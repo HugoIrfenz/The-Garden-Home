@@ -1,0 +1,20 @@
+{
+  "name": "garden-house",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=@garden-house/server & npm run dev --workspace=@garden-house/web",
+    "dev:server": "npm run dev --workspace=@garden-house/server",
+    "dev:web": "npm run dev --workspace=@garden-house/web",
+    "build": "npm run build --workspace=@garden-house/contracts && npm run build --workspace=@garden-house/presets && npm run build --workspace=@garden-house/server && npm run build --workspace=@garden-house/web",
+    "typecheck": "npm run typecheck --workspace=@garden-house/contracts && npm run typecheck --workspace=@garden-house/presets && npm run typecheck --workspace=@garden-house/server && npm run typecheck --workspace=@garden-house/web",
+    "test": "npm test --workspace=@garden-house/server",
+    "db:migrate": "npm run db:migrate --workspace=@garden-house/server",
+    "db:seed": "npm run db:seed --workspace=@garden-house/server",
+    "doctor": "npm run doctor --workspace=@garden-house/server"
+  }
+}

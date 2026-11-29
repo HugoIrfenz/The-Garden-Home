@@ -1,0 +1,22 @@
+services:
+  db:
+    image: mysql:8.4
+    container_name: garden-house-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: garden_house
+      MYSQL_USER: garden
+      MYSQL_PASSWORD: garden_local_pass
+      MYSQL_ROOT_PASSWORD: garden_root_pass
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - garden_house_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-ugarden", "-pgarden_local_pass"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  garden_house_mysql_data:
