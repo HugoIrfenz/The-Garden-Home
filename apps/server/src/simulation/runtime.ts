@@ -23,7 +23,11 @@ import {
   commitTaskEffect,
   releaseEntityReservationsForAgent,
 } from './actions/registry.js';
-import { updateAgentNeeds } from './agents/needs.js';
+import { applyNeedDelta, updateAgentNeeds } from './agents/needs.js';
+import {
+  parseOperatorCommand,
+  type ParsedOperatorCommand,
+} from './agents/command-parser.js';
 import { buildAgentObservation } from './agents/perception.js';
 import {
   buildDecisionRecord,
@@ -82,6 +86,10 @@ export class SimulationRuntime {
   private readonly taskGenerations = new Map<string, number>();
   private readonly recentActionKeys = new Map<string, string[]>();
   private readonly pendingDialogue = new Map<string, string | null>();
+  private readonly pendingOperatorInteractions = new Map<
+    string,
+    Extract<ParsedOperatorCommand, { kind: 'INTERACT_AGENT' }>
+  >();
   private readonly interactingTicksRemaining = new Map<string, number>();
   private readonly speechBubbleUntilTick = new Map<string, number>();
   private readonly lastSentByAgent = new Map<
@@ -371,6 +379,7 @@ export class SimulationRuntime {
     this.taskGenerations.clear();
     this.recentActionKeys.clear();
     this.pendingDialogue.clear();
+    this.pendingOperatorInteractions.clear();
     this.interactingTicksRemaining.clear();
     this.speechBubbleUntilTick.clear();
     this.lastSentByAgent.clear();
@@ -1537,9 +1546,170 @@ export class SimulationRuntime {
       sequence: ++this.realtimeSeq,
       payload: msg,
     });
-    this.commandQueue.markCompleted(cmd.id, { messageId: msg.id });
+
+    const parsedCommand = parseOperatorCommand(
+      cmd.text,
+      this.config.zones,
+      Array.from(this.agents.values()),
+      agent.id
+    );
+    if (parsedCommand) {
+      await this.applyParsedOperatorCommand(agent, parsedCommand);
+    }
+
+    this.commandQueue.markCompleted(cmd.id, {
+      messageId: msg.id,
+      parsedCommand: parsedCommand?.kind ?? null,
+    });
     this.broadcastCommandResult(cmd.id, 'COMPLETED');
     return true;
+  }
+
+  private async applyParsedOperatorCommand(
+    agent: AgentRuntimeState,
+    parsed: ParsedOperatorCommand
+  ): Promise<void> {
+    if (parsed.kind === 'MOVE_TO_ZONE') {
+      const zone = this.config.zones.find((z) => z.id === parsed.zoneId);
+      if (!zone) return;
+      const targetPoint = {
+        x: (zone.bounds.minX + zone.bounds.maxX) / 2,
+        z: (zone.bounds.minZ + zone.bounds.maxZ) / 2,
+      };
+      const started = await this.startOperatorWalkToPoint(
+        agent,
+        targetPoint,
+        `Going to ${parsed.zoneName}`
+      );
+      if (started) {
+        agent.speechBubble = `Heading to ${parsed.zoneName}!`;
+        this.speechBubbleUntilTick.set(agent.id, this.tickCount + 35);
+      }
+      return;
+    }
+
+    if (parsed.targetAgentId) {
+      const target = this.agents.get(parsed.targetAgentId);
+      if (!target) return;
+      const dist = Math.hypot(target.x - agent.x, target.z - agent.z);
+      if (dist <= 2.5) {
+        await this.executeOperatorInteraction(agent, parsed);
+        return;
+      }
+      const started = await this.startOperatorWalkToPoint(
+        agent,
+        { x: target.x, z: target.z },
+        `${parsed.action} ${target.displayName}`
+      );
+      if (started) {
+        this.pendingOperatorInteractions.set(agent.id, parsed);
+        agent.speechBubble = `Going to ${target.displayName}...`;
+        this.speechBubbleUntilTick.set(agent.id, this.tickCount + 35);
+      }
+      return;
+    }
+
+    await this.executeOperatorInteraction(agent, parsed);
+  }
+
+  private async startOperatorWalkToPoint(
+    agent: AgentRuntimeState,
+    target: { x: number; z: number },
+    summary: string
+  ): Promise<boolean> {
+    const walkableTarget = resolveNearestWalkablePoint(this.grid, target, 2);
+    if (!walkableTarget) return false;
+    const path = findPathAStar(this.grid, { x: agent.x, z: agent.z }, walkableTarget);
+    if (path.status === 'NO_PATH' || path.status === 'INVALID_START' || path.status === 'INVALID_TARGET') {
+      return false;
+    }
+    if (
+      agent.activeTask &&
+      (agent.activeTask.state === 'MOVING' ||
+        agent.activeTask.state === 'PLANNING' ||
+        agent.activeTask.state === 'INTERACTING')
+    ) {
+      agent.activeTask.state = 'CANCELLED';
+      agent.activeTask.finishedSimTime = this.clock.simTime;
+      agent.activeTask.resultSummary = 'Superseded by operator command';
+      releaseEntityReservationsForAgent(this.entities, agent.id);
+      this.interactingTicksRemaining.delete(agent.id);
+      await this.persistence.upsertTask(agent.activeTask);
+    }
+    this.bumpTaskGeneration(agent.id);
+    const task: AgentTaskSummary = {
+      id: crypto.randomUUID(),
+      runId: this.runId,
+      agentId: agent.id,
+      action: 'MOVE_TO',
+      targetType: 'POINT',
+      targetPoint: walkableTarget,
+      state: 'MOVING',
+      navVersion: this.navVersion,
+      waypoints: path.waypoints,
+      waypointIndex: 0,
+      createdSimTime: this.clock.simTime,
+      startedSimTime: this.clock.simTime,
+      resultSummary: summary,
+    };
+    agent.activeTask = task;
+    await this.persistence.upsertTask(task);
+    return true;
+  }
+
+  private async executeOperatorInteraction(
+    agent: AgentRuntimeState,
+    parsed: Extract<ParsedOperatorCommand, { kind: 'INTERACT_AGENT' }>
+  ): Promise<void> {
+    const target = parsed.targetAgentId ? this.agents.get(parsed.targetAgentId) : undefined;
+    let bubbleText = '';
+    if (parsed.action === 'HUG') {
+      bubbleText = target ? `*hugs ${target.displayName}*` : '*hugs warmly*';
+      agent.needs = applyNeedDelta(agent.needs, { social: 22, comfort: 12 });
+      if (target) {
+        target.needs = applyNeedDelta(target.needs, { social: 22, comfort: 12 });
+      }
+    } else if (parsed.action === 'SCOLD') {
+      bubbleText = target
+        ? `Hey ${target.displayName}, ${parsed.topic}!`
+        : `Hey! ${parsed.topic}!`;
+      if (target) {
+        target.needs = applyNeedDelta(target.needs, { comfort: -8 });
+      }
+    } else {
+      bubbleText = target ? `Hey ${target.displayName}!` : 'Hello everyone!';
+      agent.needs = applyNeedDelta(agent.needs, { social: 14 });
+      if (target) {
+        target.needs = applyNeedDelta(target.needs, { social: 14 });
+      }
+    }
+
+    agent.speechBubble = bubbleText.slice(0, 64);
+    this.speechBubbleUntilTick.set(agent.id, this.tickCount + 40);
+
+    const msg: AgentMessageRecord = {
+      id: crypto.randomUUID(),
+      runId: this.runId,
+      senderId: agent.id,
+      senderName: agent.displayName,
+      recipientId: target?.id ?? 'everyone',
+      text: bubbleText.slice(0, 160),
+      simTime: this.clock.simTime,
+      createdAt: new Date().toISOString(),
+    };
+    await this.persistence.saveMessage(msg);
+    this.broadcast({
+      type: 'agent.message',
+      runId: this.runId,
+      sequence: ++this.realtimeSeq,
+      payload: msg,
+    });
+    await this.emitEvent('OPERATOR', agent.id, 'OPERATOR_COMMAND_EXECUTED', {
+      agentId: agent.id,
+      action: parsed.action,
+      targetAgentId: target?.id ?? null,
+      text: bubbleText,
+    });
   }
 
   private updateAllNeeds(simDtSeconds: number): void {
@@ -1786,6 +1956,14 @@ export class SimulationRuntime {
         task.finishedSimTime = this.clock.simTime;
         agent.activeTask = null;
         await this.persistence.upsertTask(task);
+
+        if (exec.ok && task.action === 'MOVE_TO') {
+          const pendingOp = this.pendingOperatorInteractions.get(agent.id);
+          if (pendingOp) {
+            this.pendingOperatorInteractions.delete(agent.id);
+            await this.executeOperatorInteraction(agent, pendingOp);
+          }
+        }
 
         if (exec.ok) {
           if (exec.eventType && exec.eventPayload) {
