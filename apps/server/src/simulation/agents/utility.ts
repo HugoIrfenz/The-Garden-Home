@@ -27,6 +27,45 @@ export function computeInitiativeScore(profile: AgentProfile): number {
   return Number((sociability * 0.55 + (100 - solitude) * 0.25 + playfulness * 0.2).toFixed(2));
 }
 
+export function isConversationClosing(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes('catch you') ||
+    lower.includes('talk to you') ||
+    lower.includes('see you') ||
+    lower.includes('later') ||
+    lower.includes('sounds good') ||
+    lower.includes('sounds great') ||
+    lower.includes('sounds wonderful') ||
+    lower.includes('sounds chill') ||
+    lower.includes('sounds fun') ||
+    lower.includes('sounds lovely') ||
+    lower.includes('count me in') ||
+    lower.includes("i'm down") ||
+    lower.includes("let's do it") ||
+    lower.includes("let's do this") ||
+    lower.includes("let's dive") ||
+    lower.includes('dive into') ||
+    lower.includes("let's get into") ||
+    lower.includes("let's get started") ||
+    lower.includes("let's roll") ||
+    lower.includes("let's go") ||
+    lower.includes("let's observe") ||
+    lower.includes("let's inspect") ||
+    lower.includes("let's check") ||
+    lower.includes('check it out') ||
+    lower.includes('ready to roll') ||
+    lower.includes("can't wait") ||
+    lower.includes('excited to see') ||
+    lower.includes('on my way') ||
+    lower.includes('rest up') ||
+    lower.includes('take it easy') ||
+    lower.includes('enjoy!') ||
+    lower.includes("we're good") ||
+    lower.includes('all good')
+  );
+}
+
 export function generateCandidateActions(input: CandidateGeneratorInput): CandidateAction[] {
   const {
     agent,
@@ -44,7 +83,7 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
   const candidates: CandidateAction[] = [];
 
   const freshMessages = observation.recentMessages.filter(
-    (m) => observation.simTime - m.simTime <= 240
+    (m) => observation.simTime - m.simTime <= 1800
   );
   const operatorMsgBlob = freshMessages
     .filter((m) => m.senderId === 'operator')
@@ -56,7 +95,7 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
   const sentLower = lastSentMessage?.text.toLowerCase() ?? '';
   const recentlyDeclined =
     lastSentMessage &&
-    observation.simTime - lastSentMessage.simTime <= 180 &&
+    observation.simTime - lastSentMessage.simTime <= 900 &&
     (sentLower.includes('tired') ||
       sentLower.includes('later') ||
       sentLower.includes('pass') ||
@@ -78,25 +117,53 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
           .join(' ')
       : '';
   const sentInviteBlob =
-    lastSentMessage && observation.simTime - lastSentMessage.simTime <= 180
+    lastSentMessage && observation.simTime - lastSentMessage.simTime <= 900
       ? lastSentMessage.text.toLowerCase()
       : '';
   const freshMsgBlob = [operatorMsgBlob, peerInviteBlob, sentInviteBlob]
     .filter(Boolean)
     .join(' ');
-  const allFreshBlob = freshMessages.map((m) => m.text.toLowerCase()).join(' ');
+  const allFreshBlob = freshMessages
+    .filter((m) => m.senderId !== agent.id)
+    .map((m) => m.text.toLowerCase())
+    .join(' ');
 
-  // Hangout dwell: if a conversation partner is right here in the same room, stay and enjoy their company
+  // Hangout dwell & active conversation hold: if a conversation partner is right here in the same room
+  // and the exchange hasn't wrapped up yet, don't walk away mid-conversation
   const partnerHere = observation.nearbyAgents.some(
     (other) =>
       other.zoneId === agent.zoneId &&
       ((lastSentMessage &&
         other.id === lastSentMessage.recipientId &&
-        observation.simTime - lastSentMessage.simTime <= 180) ||
+        observation.simTime - lastSentMessage.simTime <= 900) ||
         freshMessages.some((m) => m.senderId === other.id))
   );
+  const latestConvoMsg = [...freshMessages]
+    .filter(
+      (m) =>
+        m.senderId !== 'operator' &&
+        m.senderId !== 'system' &&
+        observation.simTime - m.simTime <= 600
+    )
+    .sort((a, b) => b.simTime - a.simTime)[0];
+  const convoPartnerPresent =
+    latestConvoMsg !== undefined &&
+    observation.nearbyAgents.some(
+      (other) =>
+        other.zoneId === agent.zoneId &&
+        (other.id === latestConvoMsg.senderId || other.id === latestConvoMsg.recipientId)
+    );
+  const activeConvoOpen =
+    convoPartnerPresent &&
+    latestConvoMsg !== undefined &&
+    !isConversationClosing(latestConvoMsg.text);
 
   const floodedZones = new Set(observation.floodedZoneIds ?? []);
+  const currentZone = zones.find((z) => z.id === agent.zoneId);
+  const isInUnshelteredZone = Boolean(currentZone && !currentZone.sheltered);
+  const badWeather = observation.weather === 'storm' || observation.weather === 'rain';
+  const dayHour = (((observation.simTime % 86400) + 86400) % 86400) / 3600;
+  const isNightTime = dayHour >= 21.5 || dayHour < 6.0;
 
   // 1. Entity-based candidates from bounded perception (plus home, hazard, or message-referenced entities)
   const perceivedIds = new Set(observation.nearbyEntities.map((e) => e.id));
@@ -104,7 +171,17 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
   for (const e of allEntities) {
     if (perceivedIds.has(e.id) || floodedZones.has(e.zoneId)) continue;
     const isHome = e.zoneId === profile.homeZoneId;
-    const isSharedHighlight = e.type === 'tv' || e.type === 'stove';
+    const isSharedHighlight =
+      e.type === 'tv' ||
+      e.type === 'stove' ||
+      e.type === 'campfire' ||
+      e.type === 'fishing_spot' ||
+      ((e.type === 'fountain' ||
+        e.type === 'swing' ||
+        e.type === 'flowerbed' ||
+        e.type === 'beach_umbrella' ||
+        e.type === 'tent') &&
+        observation.weather === 'clear');
     const isUntidy = e.state.displaced === true && profile.traits.orderliness >= 65;
     const isOpenWindowInBadWeather =
       e.type === 'window' &&
@@ -117,12 +194,7 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
         observation.weather === 'storm') &&
       profile.traits.securityAwareness >= 65;
     const isMentioned =
-      freshMsgBlob.length > 0 &&
-      (freshMsgBlob.includes(e.type.toLowerCase()) ||
-        freshMsgBlob.includes(e.name.toLowerCase()) ||
-        (freshMsgBlob.includes('watch') && e.type === 'tv') ||
-        (freshMsgBlob.includes('eat') && (e.type === 'table' || e.type === 'fridge')) ||
-        (freshMsgBlob.includes('cook') && e.type === 'stove'));
+      freshMsgBlob.length > 0 && matchesEntityMention(e, freshMsgBlob);
     if (
       (isHome && candidateEntities.length < 16) ||
       isSharedHighlight ||
@@ -182,6 +254,65 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
               (floodedZones.size > 0 || observation.weather === 'storm')
             ? 24
             : 0;
+      const entityZone = zones.find((z) => z.id === entity.zoneId);
+      const zoneOccupants = allAgents.filter(
+        (a) => a.id !== agent.id && a.zoneId === entity.zoneId
+      ).length;
+      const bedroomCrowdedPenalty =
+        entityZone?.tags.includes('private') &&
+        entity.zoneId !== profile.homeZoneId &&
+        zoneOccupants >= 2 &&
+        cap !== 'CLEAN_UP' &&
+        cap !== 'CLOSE'
+          ? -30
+          : 0;
+
+      const alreadyVisitedOutingRecently = recentActionKeys.some(
+        (k) =>
+          k.includes(':garden_') ||
+          k.includes(':fishing_') ||
+          k.includes(':main_campfire') ||
+          k.includes(':beach_umbrella_') ||
+          k.includes(':cove_') ||
+          k.includes(':river_')
+      );
+      const gardenOutingBoost =
+        observation.weather === 'clear' &&
+        floodedZones.size === 0 &&
+        (entity.type === 'fountain' ||
+          entity.type === 'swing' ||
+          entity.type === 'flowerbed' ||
+          entity.type === 'bench' ||
+          entity.type === 'campfire' ||
+          entity.type === 'fishing_spot' ||
+          entity.type === 'beach_umbrella') &&
+        (cap === 'INSPECT' || cap === 'REST')
+          ? isNightTime && entity.type !== 'campfire'
+            ? -18
+            : alreadyVisitedOutingRecently || agent.zoneId === 'garden'
+              ? 4
+              : 26
+          : 0;
+      const isAgentsPersonalBed =
+        entity.type === 'bed' &&
+        (entity.zoneId === profile.homeZoneId ||
+          entity.id.includes(agent.id) ||
+          entity.name.toLowerCase().includes(agent.id));
+      const nightSleepBoost =
+        isNightTime &&
+        isAgentsPersonalBed &&
+        cap === 'REST' &&
+        agent.needs.energy < 88
+          ? 48
+          : 0;
+
+      const shelterActivityBonus =
+        badWeather && entityZone?.sheltered && cap !== 'DISPLACE'
+          ? observation.weather === 'storm'
+            ? 14
+            : 8
+          : 0;
+
       const score = scoreCandidate({
         action: cap,
         tags: entity.tags,
@@ -189,9 +320,16 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
         profile,
         needs: agent.needs,
         weather: observation.weather,
-        zone: zones.find((z) => z.id === entity.zoneId),
+        zone: entityZone,
         repetitionCount: recentActionKeys.filter((k) => k === key).length,
-        socialBoost: entityMentionBoost + dwellBonus + hazardBoost,
+        socialBoost:
+          entityMentionBoost +
+          dwellBonus +
+          hazardBoost +
+          bedroomCrowdedPenalty +
+          gardenOutingBoost +
+          nightSleepBoost +
+          shelterActivityBonus,
         entityId: entity.id,
         relevantMemories: observation.relevantMemories,
         relevantBeliefs: observation.relevantBeliefs,
@@ -214,27 +352,64 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
   // 2. Social communication with nearby or mentioned residents
   // Listen to 1-3 messages without pileup: only the newest direct peer message triggers a reply boost,
   // and skip reply boost if this agent just spoke in their previous action.
-  const justSpoke = recentActionKeys[0]?.startsWith('COMMUNICATE:') ?? false;
-  const newestDirectPeerMsg = freshMessages.find(
-    (m) => m.senderId !== 'operator' && m.senderId !== 'system' && m.recipientId === agent.id
-  );
+  const justSpoke = recentActionKeys[recentActionKeys.length - 1]?.startsWith('COMMUNICATE:') ?? false;
+  const newestDirectPeerMsg = [...freshMessages]
+    .filter(
+      (m) =>
+        m.senderId !== agent.id &&
+        m.senderId !== 'operator' &&
+        m.senderId !== 'system' &&
+        m.recipientId === agent.id
+    )
+    .sort((a, b) => b.simTime - a.simTime)[0];
   const primaryReplyTargetId = !justSpoke ? newestDirectPeerMsg?.senderId : undefined;
-
   const commTargets = new Map<
     string,
-    { id: string; displayName: string; x: number; z: number; dist: number; boost: number }
+    { id: string; displayName: string; x: number; z: number; dist: number; boost: number; isReply: boolean }
   >();
+  const getLastSentToSimTime = (otherId: string): number => {
+    let latest = lastSentMessage?.recipientId === otherId ? lastSentMessage.simTime : -1;
+    for (const m of freshMessages) {
+      if (m.senderId === agent.id && m.recipientId === otherId && m.simTime > latest) {
+        latest = m.simTime;
+      }
+    }
+    return latest;
+  };
+  const getPairExchangeCount = (otherId: string): number =>
+    freshMessages.filter(
+      (m) =>
+        (m.senderId === agent.id && m.recipientId === otherId) ||
+        (m.senderId === otherId && m.recipientId === agent.id)
+    ).length;
+
+  const shouldReplyTo = (otherId: string): boolean => {
+    if (primaryReplyTargetId !== otherId) return false;
+    if (newestDirectPeerMsg && isConversationClosing(newestDirectPeerMsg.text)) return false;
+    if (getPairExchangeCount(otherId) >= 4) return false;
+    const alreadyReplied = recentActionKeys.includes(`COMMUNICATE:${otherId}`);
+    if (!alreadyReplied) return true;
+    const lastSentTo = getLastSentToSimTime(otherId);
+    return (
+      lastSentTo >= 0 &&
+      newestDirectPeerMsg !== undefined &&
+      newestDirectPeerMsg.senderId === otherId &&
+      newestDirectPeerMsg.simTime > lastSentTo
+    );
+  };
+
   for (const other of observation.nearbyAgents.slice(0, 3)) {
     const mentioned = allFreshBlob.includes(other.displayName.toLowerCase());
-    const alreadyReplied = recentActionKeys.includes(`COMMUNICATE:${other.id}`);
-    const shouldReply = primaryReplyTargetId === other.id && !alreadyReplied;
+    const shouldReply = shouldReplyTo(other.id);
+    const pairFatigue = getPairExchangeCount(other.id) >= 4 ? -40 : 0;
     commTargets.set(other.id, {
       id: other.id,
       displayName: other.displayName,
       x: other.x,
       z: other.z,
       dist: other.distanceMeters,
-      boost: (mentioned ? 48 : 0) + (shouldReply ? 65 : 10),
+      boost: (mentioned ? 48 : 0) + (shouldReply ? 85 : 10) + pairFatigue,
+      isReply: shouldReply,
     });
   }
   for (const other of allAgents) {
@@ -242,8 +417,7 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
     const mentioned =
       allFreshBlob.includes(other.displayName.toLowerCase()) ||
       allFreshBlob.includes('everyone');
-    const alreadyReplied = recentActionKeys.includes(`COMMUNICATE:${other.id}`);
-    const shouldReply = primaryReplyTargetId === other.id && !alreadyReplied;
+    const shouldReply = shouldReplyTo(other.id);
 
     // Count how many people are already in the target's room to avoid bedroom dogpiles
     const occupantsInOtherRoom = allAgents.filter((a) => a.zoneId === other.zoneId).length;
@@ -267,9 +441,10 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
         dist,
         boost:
           (mentioned ? 55 : 0) +
-          (shouldReply ? 65 : 0) +
+          (shouldReply ? 85 : 0) +
           (wantsToVisit ? 14 : 0) -
           (isPrivateCrowded ? 25 : 0),
+        isReply: shouldReply,
       });
     }
   }
@@ -301,6 +476,7 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
 
   for (const other of commTargets.values()) {
     const key = `COMMUNICATE:${other.id}`;
+    const effectiveTurnTakingPenalty = other.isReply ? 0 : turnTakingPenalty;
     const score = scoreCandidate({
       action: 'COMMUNICATE',
       tags: ['social'],
@@ -310,7 +486,7 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
       weather: observation.weather,
       zone: undefined,
       repetitionCount: recentActionKeys.filter((k) => k === key).length,
-      socialBoost: other.boost + disasterTalkBoost + turnTakingPenalty,
+      socialBoost: other.boost + disasterTalkBoost + effectiveTurnTakingPenalty,
     });
     candidates.push({
       candidateId: `cand_communicate_${other.id}`,
@@ -327,7 +503,7 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
 
   // 3. Zone exploration / relocation candidates
   for (const zone of zones) {
-    if (zone.id === agent.zoneId || floodedZones.has(zone.id)) continue;
+    if (zone.id === agent.zoneId || floodedZones.has(zone.id) || zone.tags.includes('water')) continue;
     const cx = (zone.bounds.minX + zone.bounds.maxX) / 2;
     const cz = (zone.bounds.minZ + zone.bounds.maxZ) / 2;
     const dist = Number(Math.hypot(cx - agent.x, cz - agent.z).toFixed(2));
@@ -340,6 +516,16 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
     const occupants = allAgents.filter((a) => a.zoneId === zone.id).length;
     const isPrivateCrowded = zone.tags.includes('private') && occupants >= 2;
     const isSharedGathering = !zone.tags.includes('private') && occupants >= 1;
+    const leaveMidConvoPenalty =
+      activeConvoOpen && !zoneMentioned && floodedZones.size === 0 && !(badWeather && isInUnshelteredZone)
+        ? -38
+        : 0;
+    const stormShelterBoost =
+      badWeather && isInUnshelteredZone && zone.sheltered
+        ? observation.weather === 'storm'
+          ? 64
+          : 34
+        : 0;
 
     const score = scoreCandidate({
       action: 'MOVE_TO',
@@ -353,7 +539,9 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
       socialBoost:
         (zoneMentioned ? 48 : 0) +
         (isSharedGathering ? 12 : 0) -
-        (isPrivateCrowded ? 28 : 0),
+        (isPrivateCrowded ? 28 : 0) +
+        leaveMidConvoPenalty +
+        stormShelterBoost,
     });
 
     candidates.push({
@@ -373,10 +561,6 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
   candidates.sort((a, b) => b.score.total - a.score.total);
   const selected = candidates.slice(0, Math.max(1, maxCandidates - 1));
 
-  const huddledInDisaster =
-    (floodedZones.size > 0 || observation.weather === 'storm') &&
-    observation.nearbyAgents.filter((a) => a.zoneId === agent.zoneId).length >= 2;
-
   const waitScore = scoreCandidate({
     action: 'WAIT',
     tags: ['quiet'],
@@ -386,7 +570,7 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
     weather: observation.weather,
     zone: zones.find((z) => z.id === agent.zoneId),
     repetitionCount: recentActionKeys.filter((k) => k === 'WAIT').length,
-    socialBoost: (partnerHere ? 18 : 0) + (huddledInDisaster ? 14 : 0),
+    socialBoost: (partnerHere ? 14 : 0) + (activeConvoOpen ? 12 : 0) + (badWeather && isInUnshelteredZone ? -30 : 0),
   });
 
   selected.push({
@@ -401,6 +585,41 @@ export function generateCandidateActions(input: CandidateGeneratorInput): Candid
   return selected;
 }
 
+function normalizeMentionText(text: string): string {
+  return text.toLowerCase().replace(/['’]/g, '');
+}
+
+function matchesEntityMention(
+  entity: { name: string; type: string },
+  msgBlob: string
+): boolean {
+  const normBlob = normalizeMentionText(msgBlob);
+  const normName = normalizeMentionText(entity.name);
+  const normType = entity.type.toLowerCase();
+  if (normBlob.includes(normType) || normBlob.includes(normName)) {
+    return true;
+  }
+  const tokens = normName
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length >= 4 && tok !== 'camp' && tok !== 'trip' && tok !== 'window');
+  if (tokens.some((tok) => new RegExp(`\\b${tok}\\b`, 'i').test(normBlob))) {
+    return true;
+  }
+  if ((normBlob.includes('watch') || normBlob.includes('tv')) && normType === 'tv') return true;
+  if (
+    (normBlob.includes('eat') ||
+      normBlob.includes('food') ||
+      normBlob.includes('smores') ||
+      normBlob.includes('skewer')) &&
+    (normType === 'table' || normType === 'fridge' || normType === 'snack')
+  ) {
+    return true;
+  }
+  if ((normBlob.includes('cook') || normBlob.includes('grill')) && normType === 'stove') return true;
+  if ((normBlob.includes('plushie') || normBlob.includes('bunny')) && normType === 'plushie') return true;
+  return false;
+}
+
 function computeEntityInstructionBoost(
   entityType: string,
   entityName: string,
@@ -408,19 +627,30 @@ function computeEntityInstructionBoost(
   msgBlob: string
 ): number {
   if (!msgBlob) return 0;
-  if ((msgBlob.includes('tv') || msgBlob.includes('watch')) && entityType === 'tv' && (cap === 'OBSERVE' || cap === 'INSPECT')) {
+  const normBlob = normalizeMentionText(msgBlob);
+  // Relay instructions ("tell X to ..." / "ask X to ...") prioritize talking to X rather than doing the object task first.
+  if (/\b(?:tell|ask)\s+[a-z]+\s+to\b/.test(normBlob)) return 0;
+  if ((normBlob.includes('tv') || normBlob.includes('watch')) && entityType === 'tv' && (cap === 'OBSERVE' || cap === 'INSPECT')) {
     return 52;
   }
-  if ((msgBlob.includes('sofa') || msgBlob.includes('couch') || msgBlob.includes('rest')) && (entityType === 'sofa' || entityType === 'bed') && cap === 'REST') {
+  if ((normBlob.includes('sofa') || normBlob.includes('couch') || normBlob.includes('rest')) && (entityType === 'sofa' || entityType === 'bed') && cap === 'REST') {
     return 44;
   }
-  if ((msgBlob.includes('cook') || msgBlob.includes('eat') || msgBlob.includes('food')) && (entityType === 'stove' || entityType === 'table' || entityType === 'fridge')) {
+  if (
+    (normBlob.includes('cook') ||
+      normBlob.includes('grill') ||
+      normBlob.includes('eat') ||
+      normBlob.includes('food') ||
+      normBlob.includes('smores') ||
+      normBlob.includes('skewer')) &&
+    (entityType === 'stove' || entityType === 'table' || entityType === 'fridge' || entityType === 'snack')
+  ) {
     return 48;
   }
-  if (msgBlob.includes('paint') && entityType === 'easel') return 48;
-  if (msgBlob.includes('cctv') && entityType === 'cctv_desk') return 48;
-  if (msgBlob.includes('clean') && cap === 'CLEAN_UP') return 50;
-  if (msgBlob.includes(entityName.toLowerCase())) return 44;
+  if (normBlob.includes('paint') && entityType === 'easel') return 48;
+  if (normBlob.includes('cctv') && entityType === 'cctv_desk') return 48;
+  if (normBlob.includes('clean') && cap === 'CLEAN_UP') return 50;
+  if (matchesEntityMention({ name: entityName, type: entityType }, normBlob)) return 44;
   return 0;
 }
 
@@ -545,7 +775,11 @@ function scoreCandidate(params: {
   const estimatedTravelCost = Math.min(25, distanceMeters * 1.4);
   const repetitionPenalty = Math.min(35, repetitionCount * 14);
   const environmentalDiscomfort =
-    zone && !zone.sheltered && weather !== 'clear' ? 24 : 0;
+    zone && !zone.sheltered && weather !== 'clear' && action !== 'CLOSE'
+      ? weather === 'storm'
+        ? 58
+        : 34
+      : 0;
 
   const total = Number(
     (

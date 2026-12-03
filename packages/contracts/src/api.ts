@@ -81,6 +81,17 @@ export const CreateEntityRequestSchema = z.object({
 });
 export type CreateEntityRequest = z.infer<typeof CreateEntityRequestSchema>;
 
+export interface WorldPresetSummary {
+  id: string;
+  name: string;
+  subtitle?: string;
+  theme?: string;
+  isMain?: boolean;
+  active?: boolean;
+  configVersion: number;
+  bounds: WorldConfig['bounds'];
+}
+
 export interface WorldSnapshot {
   runId: string;
   worldId: string;

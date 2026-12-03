@@ -98,7 +98,7 @@ export function buildAgentObservation(params: {
     floodedZoneIds: [...floodedZoneIds],
     nearbyEntities: boundedEntities,
     nearbyAgents,
-    recentMessages: recentMessages.slice(0, 5),
+    recentMessages: recentMessages.slice(-6),
     houseRoster,
     untidyItems,
     lastSentText: lastSentText ?? null,

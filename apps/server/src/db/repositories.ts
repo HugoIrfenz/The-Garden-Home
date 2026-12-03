@@ -138,8 +138,13 @@ export class MySqlPersistence implements SimulationPersistence {
 
   async saveWorldConfig(config: WorldConfig): Promise<void> {
     await this.db.query(
-      `UPDATE worlds SET name = ?, config_json = ?, config_version = ? WHERE id = ?`,
-      [config.name, JSON.stringify(config), config.configVersion, config.id]
+      `INSERT INTO worlds (id, name, config_json, config_version)
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         name = VALUES(name),
+         config_json = VALUES(config_json),
+         config_version = VALUES(config_version)`,
+      [config.id, config.name, JSON.stringify(config), config.configVersion]
     );
   }
 

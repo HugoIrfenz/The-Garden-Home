@@ -68,6 +68,7 @@ async function start(): Promise<void> {
   }
 
   const worldConfig = (await persistence.loadWorldConfig('garden_home_v1')) ?? GARDEN_HOME_V1;
+  console.log(`Loaded world ${worldConfig.id} with ${worldConfig.entities.length} entities.`);
   const dbProfiles = await persistence.loadAgentProfiles();
   const profiles = dbProfiles.length > 0 ? dbProfiles : DEFAULT_AGENT_PROFILES;
   const dbRules = await persistence.listRules(worldConfig.id);

@@ -80,4 +80,45 @@ describe('REST API', () => {
       });
     expect(staleEntity.status).toBe(409);
   });
+
+  it('lists all map presets with Garden House as main and switches cleanly to trip maps', async () => {
+    const { app, runtime } = await setup();
+
+    const listRes = await request(app).get('/api/v1/worlds');
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.data).toHaveLength(4);
+    expect(listRes.body.data[0].id).toBe('garden_home_v1');
+    expect(listRes.body.data[0].isMain).toBe(true);
+    expect(listRes.body.data.map((w: { id: string }) => w.id)).toEqual([
+      'garden_home_v1',
+      'camping_trip_v1',
+      'beach_trip_v1',
+      'river_fishing_trip_v1',
+    ]);
+
+    for (const tripId of ['camping_trip_v1', 'beach_trip_v1', 'river_fishing_trip_v1']) {
+      const sel = await request(app).post('/api/v1/worlds/select').send({ worldId: tripId });
+      expect(sel.status).toBe(200);
+      expect(sel.body.data.worldId).toBe(tripId);
+      expect(sel.body.data.agents).toHaveLength(5);
+      for (const agent of sel.body.data.agents as Array<{ x: number; z: number }>) {
+        const cell = runtime.getGrid().worldToCell(agent.x, agent.z);
+        expect(runtime.getGrid().isWalkable(cell.col, cell.row)).toBe(true);
+      }
+      // Also ensure water zones have no non-pier/non-boat props floating on them and shoreline piers are reachable
+      const entities = sel.body.data.entities as Array<{ id: string; type: string; zoneId: string; properties?: Record<string, unknown> }>;
+      const waterZones = new Set(
+        (sel.body.data.config.zones as Array<{ id: string; tags: string[] }>)
+          .filter((z) => z.tags.includes('water'))
+          .map((z) => z.id)
+      );
+      for (const ent of entities) {
+        if (waterZones.has(ent.zoneId)) {
+          const isWatercraftOrPier =
+            ent.type === 'fishing_spot' || ent.properties?.landmarkKind === 'rowboat';
+          expect(isWatercraftOrPier).toBe(true);
+        }
+      }
+    }
+  });
 });

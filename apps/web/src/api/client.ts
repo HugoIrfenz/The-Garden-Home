@@ -15,6 +15,7 @@ import type {
   ScheduledEffectRecord,
   TriggerWorldEventRequest,
   WorldEvent,
+  WorldPresetSummary,
   WorldSnapshot,
 } from '@garden-house/contracts';
 
@@ -30,8 +31,19 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return body.data as T;
 }
 
-export function fetchWorldState(worldId = 'garden_home_v1'): Promise<WorldSnapshot> {
+export function fetchWorldState(worldId = 'current'): Promise<WorldSnapshot> {
   return requestJson<WorldSnapshot>(`/api/v1/worlds/${worldId}/state`);
+}
+
+export function fetchWorldPresets(): Promise<WorldPresetSummary[]> {
+  return requestJson<WorldPresetSummary[]>('/api/v1/worlds');
+}
+
+export function selectWorldPreset(worldId: string): Promise<WorldSnapshot> {
+  return requestJson<WorldSnapshot>('/api/v1/worlds/select', {
+    method: 'POST',
+    body: JSON.stringify({ worldId }),
+  });
 }
 
 export function fetchRunEvents(runId = 'current', limit = 40): Promise<WorldEvent[]> {

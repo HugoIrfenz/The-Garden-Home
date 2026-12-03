@@ -13,6 +13,7 @@ import {
   SendAgentMessageSchema,
   TriggerWorldEventSchema,
 } from '@garden-house/contracts';
+import { getWorldPresetById, WORLD_PRESETS } from '@garden-house/presets';
 import {
   DEFAULT_MAX_ASSET_BYTES,
   readStoredGlb,
@@ -95,20 +96,47 @@ export function createApiRouter(deps: RouterDeps): express.Router {
   router.get('/api/v1/worlds', (_req: Request, res: Response) => {
     const snap = deps.runtime.getSnapshot();
     res.json({
-      data: [
-        {
-          id: snap.config.id,
-          name: snap.config.name,
-          configVersion: snap.config.configVersion,
-          bounds: snap.config.bounds,
-        },
-      ],
+      data: WORLD_PRESETS.map((preset) => {
+        const isActive = preset.id === snap.worldId;
+        return {
+          id: preset.id,
+          name: isActive ? snap.config.name : preset.name,
+          subtitle: isActive ? (snap.config.subtitle ?? preset.subtitle) : preset.subtitle,
+          theme: isActive ? (snap.config.theme ?? preset.theme) : preset.theme,
+          isMain: preset.id === 'garden_home_v1',
+          active: isActive,
+          configVersion: isActive ? snap.configVersion : preset.configVersion,
+          bounds: isActive ? snap.config.bounds : preset.bounds,
+        };
+      }),
     });
+  });
+
+  router.post('/api/v1/worlds/select', async (req: Request, res: Response) => {
+    try {
+      const worldId =
+        req.body && typeof (req.body as { worldId?: unknown }).worldId === 'string'
+          ? (req.body as { worldId: string }).worldId
+          : '';
+      const preset = getWorldPresetById(worldId);
+      if (!preset) {
+        sendError(res, 404, 'WORLD_NOT_FOUND', `Unknown world preset: ${worldId}`);
+        return;
+      }
+      const saved = await deps.persistence.loadWorldConfig(preset.id);
+      const chosenConfig =
+        saved && saved.configVersion >= preset.configVersion ? saved : preset;
+      const snap = await deps.runtime.switchWorld(chosenConfig);
+      res.json({ data: snap });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to switch world preset';
+      sendError(res, 500, 'WORLD_SWITCH_FAILED', msg);
+    }
   });
 
   router.get('/api/v1/worlds/:worldId', (req: Request, res: Response) => {
     const snap = deps.runtime.getSnapshot();
-    if (req.params.worldId !== snap.worldId) {
+    if (req.params.worldId !== 'current' && req.params.worldId !== snap.worldId) {
       sendError(res, 404, 'WORLD_NOT_FOUND', `World ${req.params.worldId} not found`);
       return;
     }
@@ -117,7 +145,7 @@ export function createApiRouter(deps: RouterDeps): express.Router {
 
   router.get('/api/v1/worlds/:worldId/state', (req: Request, res: Response) => {
     const snap = deps.runtime.getSnapshot();
-    if (req.params.worldId !== snap.worldId) {
+    if (req.params.worldId !== 'current' && req.params.worldId !== snap.worldId) {
       sendError(res, 404, 'WORLD_NOT_FOUND', `World ${req.params.worldId} not found`);
       return;
     }
@@ -126,7 +154,7 @@ export function createApiRouter(deps: RouterDeps): express.Router {
 
   router.get('/api/v1/worlds/:worldId/zones', (req: Request, res: Response) => {
     const snap = deps.runtime.getSnapshot();
-    if (req.params.worldId !== snap.worldId) {
+    if (req.params.worldId !== 'current' && req.params.worldId !== snap.worldId) {
       sendError(res, 404, 'WORLD_NOT_FOUND', `World ${req.params.worldId} not found`);
       return;
     }

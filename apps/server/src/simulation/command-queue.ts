@@ -29,6 +29,7 @@ export type SimulationCommand =
   | { id: string; type: 'TRIGGER_EVENT'; payload: TriggerWorldEventRequest }
   | { id: string; type: 'UPSERT_RULE'; rule: EventRule }
   | { id: string; type: 'DECISION_RESULT'; result: ScheduledDecisionResult; trigger: string }
+  | { id: string; type: 'MID_TASK_REPLY'; result: ScheduledDecisionResult; recipientId: string }
   | { id: string; type: 'PATCH_AGENT_PROFILE'; agentId: string; payload: PatchAgentProfileRequest }
   | { id: string; type: 'SEND_OPERATOR_MESSAGE'; agentId: string; text: string; senderName: string };
 

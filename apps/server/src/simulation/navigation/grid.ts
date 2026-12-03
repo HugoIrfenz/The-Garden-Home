@@ -43,11 +43,9 @@ export class OccupancyGrid {
       }
     }
 
-    if (floodedZoneIds.size > 0) {
-      for (const zone of config.zones) {
-        if (floodedZoneIds.has(zone.id)) {
-          this.rasterizeZoneBlocked(zone);
-        }
+    for (const zone of config.zones) {
+      if (zone.tags.includes('water') || floodedZoneIds.has(zone.id)) {
+        this.rasterizeZoneBlocked(zone);
       }
     }
   }

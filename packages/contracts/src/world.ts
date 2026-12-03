@@ -83,11 +83,16 @@ export interface EntityRuntimeState {
   reservedByAgentId?: string | null;
 }
 
+export type WorldTheme = 'house' | 'camping' | 'beach' | 'fishing';
+
 export interface WorldConfig {
   id: string;
   schemaVersion: 1;
   configVersion: number;
   name: string;
+  theme?: WorldTheme;
+  subtitle?: string;
+  tripContext?: string;
   bounds: {
     width: number;
     depth: number;

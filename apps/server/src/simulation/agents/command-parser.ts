@@ -7,10 +7,11 @@ export type ParsedOperatorCommand =
       kind: 'MOVE_TO_ZONE';
       zoneId: string;
       zoneName: string;
+      preferRest?: boolean;
     }
   | {
       kind: 'INTERACT_AGENT';
-      action: 'HUG' | 'SCOLD' | 'GREET';
+      action: 'HUG' | 'SCOLD' | 'GREET' | 'GIVE';
       targetAgentId: string | null;
       targetName: string | null;
       topic: string;
@@ -80,7 +81,18 @@ export function parseOperatorCommand(
 
   if (/\b(scold|reprimand|tell off|lecture)\b/i.test(lower)) {
     const target = findMentionedAgent(lower, agents, selfAgentId);
-    const topic = trimmed.replace(/^(scold|reprimand|tell off|lecture)\s*/i, '').trim() || trimmed;
+    let topic = trimmed
+      .replace(/^(?:go\s+(?:and\s+)?|see\s+\w+\s+and\s+)?(scold|reprimand|tell off|lecture)\s*/i, '')
+      .trim();
+    if (target) {
+      const nameRe = new RegExp(`^(?:${target.id}|${target.displayName}|her|him|them)\\b\\s*(?:for|about)?\\s*`, 'i');
+      topic = topic.replace(nameRe, '').trim();
+    }
+    if (!topic) {
+      topic = target
+        ? `behave yourself—Hugo told me to keep you in line`
+        : `everyone needs to behave around here`;
+    }
     return {
       kind: 'INTERACT_AGENT',
       action: 'SCOLD',
@@ -90,19 +102,54 @@ export function parseOperatorCommand(
     };
   }
 
-  // 2. Zone navigation commands ("go to the living room", "walk to kitchen", etc.)
-  if (/\b(go|walk|head|move|run|come)\s+(to|into|inside)\b/i.test(lower)) {
-    const zone = findMentionedZone(lower, zones);
-    if (zone) {
+  // 2. Give / bring item commands ("take pastries and give it to nixia", "bring water to angela")
+  if (/\b(give|bring|hand|deliver|share)\b/i.test(lower)) {
+    const target = findMentionedAgent(lower, agents, selfAgentId);
+    if (target) {
+      let item = 'something nice';
+      const takeMatch = trimmed.match(
+        /\b(?:take|grab|pick\s+up|bring|give|hand|deliver)\s+(?:some\s+)?(.+?)(?:\s+(?:and\s+(?:give|bring|hand|deliver)\s+(?:it|them|this|that)?\s*to|to|for)\s+\w+|\s*[?!.]*$)/i
+      );
+      if (takeMatch && takeMatch[1]) {
+        const cleaned = takeMatch[1]
+          .replace(new RegExp(`^(?:${target.id}|${target.displayName})\\s+(?:some\\s+)?`, 'i'), '')
+          .replace(/\b(?:it|them|this|that)\b/gi, '')
+          .trim();
+        if (cleaned.length > 0 && cleaned.toLowerCase() !== target.displayName.toLowerCase()) {
+          item = cleaned;
+        }
+      }
       return {
-        kind: 'MOVE_TO_ZONE',
-        zoneId: zone.id,
-        zoneName: zone.name,
+        kind: 'INTERACT_AGENT',
+        action: 'GIVE',
+        targetAgentId: target.id,
+        targetName: target.displayName,
+        topic: item,
       };
     }
   }
 
-  // 3. "See <agent>" / "visit <agent>" / "find <agent>"
+  // 3. Zone navigation commands ("go to the living room", "sit at the garden", etc.)
+  if (/\b(go|walk|head|move|run|come|sit|relax|rest|stay|hang out|chill)\s+(to|into|inside|at|in)\b/i.test(lower)) {
+    const zone = findMentionedZone(lower, zones);
+    if (zone) {
+      const preferRest = /\b(sit|relax|rest)\b/i.test(lower);
+      return preferRest
+        ? {
+            kind: 'MOVE_TO_ZONE',
+            zoneId: zone.id,
+            zoneName: zone.name,
+            preferRest: true,
+          }
+        : {
+            kind: 'MOVE_TO_ZONE',
+            zoneId: zone.id,
+            zoneName: zone.name,
+          };
+    }
+  }
+
+  // 4. "See <agent>" / "visit <agent>" / "find <agent>"
   if (/\b(see|visit|find|check on|talk to|greet)\b/i.test(lower)) {
     const target = findMentionedAgent(lower, agents, selfAgentId);
     if (target) {

@@ -33,7 +33,11 @@ import {
   buildDecisionRecord,
   DecisionScheduler,
 } from './agents/scheduler.js';
-import { computeInitiativeScore, generateCandidateActions } from './agents/utility.js';
+import {
+  computeInitiativeScore,
+  generateCandidateActions,
+  isConversationClosing,
+} from './agents/utility.js';
 import { SimulationClock } from './clock.js';
 import { CommandQueue, type CommandRecord, type SimulationCommand } from './command-queue.js';
 import { BudgetGuard } from './decision/budget.js';
@@ -90,6 +94,9 @@ export class SimulationRuntime {
     string,
     Extract<ParsedOperatorCommand, { kind: 'INTERACT_AGENT' }>
   >();
+  private readonly midTaskReplyCooldownSim = new Map<string, number>();
+  private readonly midTaskReplyInFlight = new Set<string>();
+  private readonly midTaskPausedUntilTick = new Map<string, number>();
   private readonly interactingTicksRemaining = new Map<string, number>();
   private readonly speechBubbleUntilTick = new Map<string, number>();
   private readonly lastSentByAgent = new Map<
@@ -111,6 +118,7 @@ export class SimulationRuntime {
   private readonly budgetGuard: BudgetGuard;
   private readonly ruleEngine: RuleEngine;
   private weather: 'clear' | 'rain' | 'storm' = 'clear';
+  private weatherChangedSimTime: number | null = null;
   private floodedZoneIds = new Set<string>();
   private entitiesDirty = false;
   private envDirty = false;
@@ -172,11 +180,86 @@ export class SimulationRuntime {
       profiles: this.profiles,
     });
     await this.persistence.saveSnapshot(this.getSnapshot());
-    await this.emitEvent('SYSTEM', 'runtime', 'RUN_INITIALIZED', {
+      await this.emitEvent('SYSTEM', 'runtime', 'RUN_INITIALIZED', {
       worldId: this.config.id,
       configVersion: this.config.configVersion,
       status: this.status,
     });
+    await this.seedTripMemoriesIfApplicable();
+  }
+
+  private async seedTripMemoriesIfApplicable(): Promise<void> {
+    if (!this.config.tripContext) return;
+    for (const profile of this.profiles) {
+      await this.recordScopedMemoryAndConsolidate({
+        id: crypto.randomUUID(),
+        runId: this.runId,
+        ownerAgentId: profile.id,
+        kind: 'EPISODIC',
+        sourceType: 'OBSERVATION',
+        sourceEventId: `trip_arrival:${this.config.id}:${profile.id}`,
+        sourceAgentId: null,
+        entityIds: [],
+        tags: ['trip', this.config.theme ?? 'trip'],
+        summary: `We arrived together for the ${this.config.name}. ${this.config.tripContext}`,
+        facts: { worldId: this.config.id, theme: this.config.theme ?? 'trip' },
+        importance: 0.9,
+        confidence: 1.0,
+        simTime: this.clock.simTime,
+        createdAt: new Date().toISOString(),
+        archived: false,
+      });
+    }
+  }
+
+  async switchWorld(newConfig: WorldConfig): Promise<WorldSnapshot> {
+    this.status = 'PAUSED';
+    this.scheduler.reset();
+    this.ruleEngine.reset(this.seed);
+    this.weather = 'clear';
+    this.weatherChangedSimTime = null;
+    this.floodedZoneIds.clear();
+    this.recentRoomMessages.length = 0;
+    this.zoneLastSpokenWallMs.clear();
+    this.agentDiscoveries.clear();
+    this.zoneDwellSeconds.clear();
+    this.retrievalCountThisRun = 0;
+    await this.persistence.updateRunStatus(this.runId, 'COMPLETED', true);
+    this.config = structuredClone(newConfig);
+    await this.persistence.saveWorldConfig(this.config);
+    this.runId = crypto.randomUUID();
+    this.eventSeq = 0;
+    this.worldRevision = 1;
+    this.navVersion = 1;
+    this.clock.reset(this.config.clock.startSimSeconds);
+    this.entities = this.buildInitialEntities();
+    this.grid = new OccupancyGrid(this.config, this.entities, this.navVersion);
+    this.initAgents();
+    this.lastTrajectoryTick.clear();
+    await this.persistence.createRun({
+      runId: this.runId,
+      worldId: this.config.id,
+      seed: this.seed,
+      status: this.status,
+      config: this.config,
+      profiles: this.profiles,
+    });
+    await this.seedTripMemoriesIfApplicable();
+    const snap = this.getSnapshot();
+    await this.persistence.saveSnapshot(snap);
+    await this.emitEvent('OPERATOR', 'operator', 'WORLD_SWITCHED', {
+      worldId: this.config.id,
+      worldName: this.config.name,
+      newRunId: this.runId,
+    });
+    this.broadcast({
+      type: 'world.snapshot',
+      serverVersion: '0.1.0',
+      protocolVersion: 1,
+      sequence: ++this.realtimeSeq,
+      payload: snap,
+    });
+    return snap;
   }
 
   startLoop(): void {
@@ -315,6 +398,9 @@ export class SimulationRuntime {
       this.updateAllNeeds(simDt);
       if (this.tickCount % 20 === 0) {
         this.tickWorldTimers();
+        if (await this.maybeAutoClearWeather()) {
+          dirty = true;
+        }
       }
       if (await this.processDueRuleEffects()) {
         dirty = true;
@@ -380,13 +466,48 @@ export class SimulationRuntime {
     this.recentActionKeys.clear();
     this.pendingDialogue.clear();
     this.pendingOperatorInteractions.clear();
+    this.midTaskReplyCooldownSim.clear();
+    this.midTaskReplyInFlight.clear();
+    this.midTaskPausedUntilTick.clear();
     this.interactingTicksRemaining.clear();
     this.speechBubbleUntilTick.clear();
     this.lastSentByAgent.clear();
 
+    const hasZone = (zoneId: string) => this.config.zones.some((z) => z.id === zoneId);
+    const sharedFallbackZone =
+      this.config.zones.find((z) => z.id === this.config.safeZoneIds[0]) ?? this.config.zones[0];
+
     for (const profile of this.profiles) {
+      let rawSpawn = profile.spawn;
+      let resolvedHomeZoneId = profile.homeZoneId;
+      if (!hasZone(profile.homeZoneId)) {
+        const personalBed = this.entities.find(
+          (e) =>
+            e.type === 'bed' &&
+            (e.id.includes(profile.id) || e.name.toLowerCase().includes(profile.id))
+        );
+        if (personalBed) {
+          resolvedHomeZoneId = personalBed.zoneId;
+        } else if (sharedFallbackZone) {
+          resolvedHomeZoneId = sharedFallbackZone.id;
+        }
+        const hubZone = sharedFallbackZone ?? this.config.zones[0];
+        if (hubZone) {
+          const offset = agentCircleOffset(profile.id, 1.5);
+          rawSpawn = {
+            x: (hubZone.bounds.minX + hubZone.bounds.maxX) / 2 + offset.dx,
+            z: (hubZone.bounds.minZ + hubZone.bounds.maxZ) / 2 + offset.dz,
+          };
+        }
+      }
       const walkable =
-        resolveNearestWalkablePoint(this.grid, profile.spawn, 3) ?? profile.spawn;
+        resolveNearestWalkablePoint(this.grid, rawSpawn, 4) ??
+        resolveNearestWalkablePoint(
+          this.grid,
+          { x: this.config.bounds.width / 2, z: this.config.bounds.depth / 2 },
+          6
+        ) ??
+        rawSpawn;
       const zoneId = this.grid.findZoneAt(this.config.zones, walkable.x, walkable.z);
       this.taskGenerations.set(profile.id, 1);
       this.recentActionKeys.set(profile.id, []);
@@ -395,7 +516,7 @@ export class SimulationRuntime {
         displayName: profile.displayName,
         accentColor: profile.accentColor,
         spriteAssetId: profile.spriteAssetId,
-        homeZoneId: profile.homeZoneId,
+        homeZoneId: resolvedHomeZoneId,
         x: walkable.x,
         z: walkable.z,
         facing: 0,
@@ -529,6 +650,10 @@ export class SimulationRuntime {
 
       case 'DECISION_RESULT': {
         return this.handleDecisionResult(cmd);
+      }
+
+      case 'MID_TASK_REPLY': {
+        return this.handleMidTaskReply(cmd);
       }
 
       case 'PATCH_AGENT_PROFILE': {
@@ -891,6 +1016,8 @@ export class SimulationRuntime {
     if (type === 'WEATHER_CHANGED') {
       const nextWeather = payload.weather ?? 'clear';
       this.weather = nextWeather;
+      this.weatherChangedSimTime =
+        nextWeather === 'storm' || nextWeather === 'rain' ? this.clock.simTime : null;
       this.envDirty = true;
       const ev = await this.emitEvent('OPERATOR', 'operator', 'WEATHER_CHANGED', {
         weather: nextWeather,
@@ -911,10 +1038,13 @@ export class SimulationRuntime {
         await this.persistence.saveScheduledEffect(s);
       }
       if (nextWeather === 'storm') {
-        await this.triggerDisasterAlert(
-          'Severe storm outside! Thunder and strong wind are rattling the windows—close any open windows and check on everyone!',
-          18
+        const hasOpenWindows = this.entities.some(
+          (e) => e.type === 'window' && e.state.open === true
         );
+        const alertMsg = hasOpenWindows
+          ? 'Severe storm outside! Thunder and strong wind are rattling the windows—close any open windows and get under shelter!'
+          : `Severe storm rolling over ${this.config.name}! Heavy rain and lightning outside—head into a sheltered tent, cabin, or covered canopy now!`;
+        await this.triggerDisasterAlert(alertMsg, 18);
       }
       this.commandQueue.markCompleted(cmd.id, { weather: nextWeather, scheduled: scheduled.length });
       this.broadcastCommandResult(cmd.id, 'COMPLETED');
@@ -922,7 +1052,10 @@ export class SimulationRuntime {
     }
 
     if (type === 'FLOOD_ZONE') {
-      const zoneIds = payload.zoneIds && payload.zoneIds.length > 0 ? payload.zoneIds : ['garden'];
+      const defaultOutdoor =
+        this.config.zones.find((z) => z.id === 'garden' || !z.indoor)?.id ?? 'garden';
+      const zoneIds =
+        payload.zoneIds && payload.zoneIds.length > 0 ? payload.zoneIds : [defaultOutdoor];
       const candidateFlooded = new Set(this.floodedZoneIds);
       for (const z of zoneIds) candidateFlooded.add(z);
 
@@ -1228,6 +1361,164 @@ export class SimulationRuntime {
     return next;
   }
 
+  private maybeDispatchMidTaskReply(
+    recipient: AgentRuntimeState,
+    sender: AgentRuntimeState,
+    incomingMsg: AgentMessageRecord
+  ): void {
+    const profile = this.profiles.find((p) => p.id === recipient.id);
+    if (!profile || profile.decision.mode === 'paused') return;
+    if (this.midTaskReplyInFlight.has(recipient.id)) return;
+    const lastSim = this.midTaskReplyCooldownSim.get(recipient.id) ?? -999;
+    if (this.clock.simTime - lastSim < 300) return;
+
+    this.midTaskReplyInFlight.add(recipient.id);
+    this.midTaskReplyCooldownSim.set(recipient.id, this.clock.simTime);
+    // Pause recipient's current task briefly and face the speaker while replying
+    this.midTaskPausedUntilTick.set(recipient.id, this.tickCount + 50);
+    const dx = sender.x - recipient.x;
+    const dz = sender.z - recipient.z;
+    if (Math.hypot(dx, dz) > 1e-4) {
+      recipient.facing = Math.atan2(dx, dz);
+    }
+
+    const allAgents = Array.from(this.agents.values());
+    const lastSent = this.lastSentByAgent.get(recipient.id) ?? null;
+    const observation = buildAgentObservation({
+      agent: recipient,
+      profile,
+      allAgents,
+      entities: this.entities,
+      recentMessages: [incomingMsg],
+      weather: this.weather,
+      floodedZoneIds: Array.from(this.floodedZoneIds),
+      simTime: this.clock.simTime,
+      lastSentText: lastSent && this.clock.simTime - lastSent.simTime <= 180 ? lastSent.text : null,
+    });
+
+    const activityDesc = recipient.activeTask?.resultSummary || recipient.activeTask?.action || 'busy';
+    const candidate = {
+      candidateId: `cand_mid_reply_${sender.id}`,
+      action: 'COMMUNICATE' as const,
+      targetType: 'AGENT' as const,
+      targetId: sender.id,
+      targetName: sender.displayName,
+      targetPoint: { x: sender.x, z: sender.z },
+      estimatedDistanceMeters: Number(Math.hypot(sender.x - recipient.x, sender.z - recipient.z).toFixed(2)),
+      score: {
+        needBenefit: 25,
+        preferenceMatch: 10,
+        noveltyBenefit: 0,
+        relevantMemoryBenefit: 0,
+        socialCoordinationBenefit: 35,
+        estimatedTravelCost: 0,
+        interruptionCost: 0,
+        repetitionPenalty: 0,
+        environmentalDiscomfort: 0,
+        total: 70,
+      },
+      summary: `Reply naturally to ${sender.displayName} while in the middle of: ${activityDesc}`,
+    };
+
+    void this.scheduler.dispatchDecision(
+      {
+        runId: this.runId,
+        decisionId: crypto.randomUUID(),
+        agentId: recipient.id,
+        snapshotRevision: this.worldRevision,
+        taskGeneration: this.taskGenerations.get(recipient.id) ?? 1,
+        simTime: this.clock.simTime,
+        profile: structuredClone(profile),
+        needs: { ...recipient.needs },
+        observation,
+        candidateActions: [candidate],
+      },
+      (result) => {
+        this.midTaskReplyInFlight.delete(recipient.id);
+        this.commandQueue.enqueue({
+          id: crypto.randomUUID(),
+          type: 'MID_TASK_REPLY',
+          result,
+          recipientId: sender.id,
+        });
+      }
+    );
+  }
+
+  private async handleMidTaskReply(
+    cmd: Extract<SimulationCommand, { type: 'MID_TASK_REPLY' }>
+  ): Promise<boolean> {
+    const { result, recipientId } = cmd;
+    const agent = this.agents.get(result.input.agentId);
+    if (!agent || result.input.runId !== this.runId) {
+      this.commandQueue.markFailed(cmd.id, 'REJECTED', 'Stale mid-task reply');
+      return false;
+    }
+
+    const target = this.agents.get(recipientId);
+    const rawText = result.outcome.proposal.dialogue?.trim();
+    const text = (
+      rawText && rawText.length > 0
+        ? rawText
+        : target
+          ? `Hey ${target.displayName}, give me a sec while I finish this!`
+          : 'Just a sec—in the middle of something!'
+    ).slice(0, 160);
+
+    const msg: AgentMessageRecord = {
+      id: crypto.randomUUID(),
+      runId: this.runId,
+      senderId: agent.id,
+      senderName: agent.displayName,
+      recipientId,
+      text,
+      simTime: this.clock.simTime,
+      createdAt: new Date().toISOString(),
+    };
+
+    await this.persistence.saveMessage(msg);
+    this.recentRoomMessages.push({
+      msg,
+      zoneId: agent.zoneId,
+      x: agent.x,
+      z: agent.z,
+    });
+    if (this.recentRoomMessages.length > 20) {
+      this.recentRoomMessages.shift();
+    }
+    this.lastSentByAgent.set(agent.id, {
+      recipientId,
+      text,
+      simTime: this.clock.simTime,
+    });
+    agent.needs = applyNeedDelta(agent.needs, { social: 8 });
+    agent.speechBubble = text;
+    this.speechBubbleUntilTick.set(agent.id, this.tickCount + 55);
+    // Hold the brief pause for ~1.2s while speaking, then resume their paused task
+    if (agent.activeTask) {
+      this.midTaskPausedUntilTick.set(agent.id, this.tickCount + 12);
+    } else {
+      this.midTaskPausedUntilTick.delete(agent.id);
+    }
+
+    await this.emitEvent('AGENT', agent.id, 'MESSAGE_DELIVERED', {
+      senderId: agent.id,
+      recipientId,
+      text,
+      midTask: true,
+    });
+    this.broadcast({
+      type: 'agent.message',
+      runId: this.runId,
+      sequence: ++this.realtimeSeq,
+      payload: msg,
+    });
+
+    this.commandQueue.markCompleted(cmd.id, { messageId: msg.id });
+    this.broadcastCommandResult(cmd.id, 'COMPLETED');
+    return true;
+  }
+
   private async handleDecisionResult(
     cmd: Extract<SimulationCommand, { type: 'DECISION_RESULT' }>
   ): Promise<boolean> {
@@ -1267,12 +1558,21 @@ export class SimulationRuntime {
       return false;
     }
 
-    // Enforce strict room turn-taking even if two async LLM calls resolved at the same moment
+    // Enforce room turn-taking for overlapping unsolicited speech, but never drop a direct reply
     if (selectedCandidate.action === 'COMMUNICATE') {
       const nowMs = Date.now();
+      const isDirectReply =
+        selectedCandidate.targetId !== undefined &&
+        input.observation.recentMessages.some(
+          (m) =>
+            m.senderId === selectedCandidate.targetId &&
+            m.recipientId === agent.id &&
+            this.clock.simTime - m.simTime <= 1200
+        );
       const zoneBusy =
+        !isDirectReply &&
         agent.zoneId !== null &&
-        (nowMs - (this.zoneLastSpokenWallMs.get(agent.zoneId) ?? 0) < 3500 ||
+        (nowMs - (this.zoneLastSpokenWallMs.get(agent.zoneId) ?? 0) < 1200 ||
           Array.from(this.agents.values()).some(
             (other) =>
               other.id !== agent.id &&
@@ -1572,17 +1872,48 @@ export class SimulationRuntime {
     if (parsed.kind === 'MOVE_TO_ZONE') {
       const zone = this.config.zones.find((z) => z.id === parsed.zoneId);
       if (!zone) return;
-      const targetPoint = {
+      let targetPoint = {
         x: (zone.bounds.minX + zone.bounds.maxX) / 2,
         z: (zone.bounds.minZ + zone.bounds.maxZ) / 2,
       };
+      let restEntityId: string | undefined;
+      if (parsed.preferRest) {
+        const restEntity = this.entities.find(
+          (e) =>
+            e.zoneId === zone.id &&
+            e.capabilities.includes('REST') &&
+            (!e.reservedByAgentId || e.reservedByAgentId === agent.id)
+        );
+        if (restEntity) {
+          const resolved = findEntityInteractionPath(
+            this.grid,
+            { x: agent.x, z: agent.z },
+            restEntity
+          );
+          if (resolved) {
+            targetPoint = resolved.point;
+            restEntityId = restEntity.id;
+          }
+        }
+      }
       const started = await this.startOperatorWalkToPoint(
         agent,
         targetPoint,
-        `Going to ${parsed.zoneName}`
+        restEntityId ? `Sitting in ${parsed.zoneName}` : `Going to ${parsed.zoneName}`,
+        undefined,
+        restEntityId
       );
       if (started) {
-        agent.speechBubble = `Heading to ${parsed.zoneName}!`;
+        if (restEntityId) {
+          const restEntity = this.entities.find((e) => e.id === restEntityId);
+          if (restEntity) {
+            restEntity.reservedByAgentId = agent.id;
+            restEntity.state.occupiedBy = agent.id;
+          }
+        }
+        agent.speechBubble = restEntityId
+          ? `Heading to sit in ${parsed.zoneName}!`
+          : `Heading to ${parsed.zoneName}!`;
         this.speechBubbleUntilTick.set(agent.id, this.tickCount + 35);
       }
       return;
@@ -1592,18 +1923,19 @@ export class SimulationRuntime {
       const target = this.agents.get(parsed.targetAgentId);
       if (!target) return;
       const dist = Math.hypot(target.x - agent.x, target.z - agent.z);
-      if (dist <= 2.5) {
+      if (dist <= 2.2) {
         await this.executeOperatorInteraction(agent, parsed);
         return;
       }
       const started = await this.startOperatorWalkToPoint(
         agent,
         { x: target.x, z: target.z },
-        `${parsed.action} ${target.displayName}`
+        `${parsed.action} ${target.displayName}`,
+        { action: 'COMMUNICATE', targetId: target.id, targetName: target.displayName }
       );
       if (started) {
         this.pendingOperatorInteractions.set(agent.id, parsed);
-        agent.speechBubble = `Going to ${target.displayName}...`;
+        agent.speechBubble = `Heading over to ${target.displayName}...`;
         this.speechBubbleUntilTick.set(agent.id, this.tickCount + 35);
       }
       return;
@@ -1615,7 +1947,9 @@ export class SimulationRuntime {
   private async startOperatorWalkToPoint(
     agent: AgentRuntimeState,
     target: { x: number; z: number },
-    summary: string
+    summary: string,
+    agentTarget?: { action: 'COMMUNICATE'; targetId: string; targetName: string },
+    restEntityId?: string
   ): Promise<boolean> {
     const walkableTarget = resolveNearestWalkablePoint(this.grid, target, 2);
     if (!walkableTarget) return false;
@@ -1641,8 +1975,9 @@ export class SimulationRuntime {
       id: crypto.randomUUID(),
       runId: this.runId,
       agentId: agent.id,
-      action: 'MOVE_TO',
-      targetType: 'POINT',
+      action: agentTarget ? agentTarget.action : restEntityId ? 'REST' : 'MOVE_TO',
+      targetType: agentTarget ? 'AGENT' : restEntityId ? 'ENTITY' : 'POINT',
+      targetId: agentTarget?.targetId ?? restEntityId,
       targetPoint: walkableTarget,
       state: 'MOVING',
       navVersion: this.navVersion,
@@ -1676,6 +2011,22 @@ export class SimulationRuntime {
       if (target) {
         target.needs = applyNeedDelta(target.needs, { comfort: -8 });
       }
+    } else if (parsed.action === 'GIVE') {
+      bubbleText = target
+        ? `Here ${target.displayName}, I brought ${parsed.topic}!`
+        : `I brought ${parsed.topic}!`;
+      agent.needs = applyNeedDelta(agent.needs, { social: 18, comfort: 10 });
+      if (target) {
+        const isRefreshment =
+          /\b(pastries|pastry|food|snack|cookie|cookies|cake|water|drink|tea|coffee|breakfast|lunch|dinner|meal|plate|sandwich|fruit)\b/i.test(
+            parsed.topic
+          );
+        target.needs = applyNeedDelta(target.needs, {
+          social: 18,
+          comfort: 10,
+          ...(isRefreshment ? { energy: 10 } : {}),
+        });
+      }
     } else {
       bubbleText = target ? `Hey ${target.displayName}!` : 'Hello everyone!';
       agent.needs = applyNeedDelta(agent.needs, { social: 14 });
@@ -1684,8 +2035,9 @@ export class SimulationRuntime {
       }
     }
 
-    agent.speechBubble = bubbleText.slice(0, 64);
-    this.speechBubbleUntilTick.set(agent.id, this.tickCount + 40);
+    const spokenText = bubbleText.slice(0, 160);
+    agent.speechBubble = spokenText.slice(0, 64);
+    this.speechBubbleUntilTick.set(agent.id, this.tickCount + 55);
 
     const msg: AgentMessageRecord = {
       id: crypto.randomUUID(),
@@ -1693,23 +2045,70 @@ export class SimulationRuntime {
       senderId: agent.id,
       senderName: agent.displayName,
       recipientId: target?.id ?? 'everyone',
-      text: bubbleText.slice(0, 160),
+      text: spokenText,
       simTime: this.clock.simTime,
       createdAt: new Date().toISOString(),
     };
     await this.persistence.saveMessage(msg);
+    this.recentRoomMessages.push({
+      msg,
+      zoneId: agent.zoneId,
+      x: agent.x,
+      z: agent.z,
+    });
+    if (this.recentRoomMessages.length > 20) {
+      this.recentRoomMessages.shift();
+    }
+    this.lastSentByAgent.set(agent.id, {
+      recipientId: msg.recipientId,
+      text: spokenText,
+      simTime: this.clock.simTime,
+    });
+    if (target) {
+      if (target.activeTask === null) {
+        this.scheduler.triggerNow(target.id);
+      } else {
+        this.maybeDispatchMidTaskReply(target, agent, msg);
+      }
+    }
     this.broadcast({
       type: 'agent.message',
       runId: this.runId,
       sequence: ++this.realtimeSeq,
       payload: msg,
     });
-    await this.emitEvent('OPERATOR', agent.id, 'OPERATOR_COMMAND_EXECUTED', {
+    const ev = await this.emitEvent('OPERATOR', agent.id, 'OPERATOR_COMMAND_EXECUTED', {
       agentId: agent.id,
       action: parsed.action,
       targetAgentId: target?.id ?? null,
-      text: bubbleText,
+      text: spokenText,
     });
+    await this.recordScopedMemoryAndConsolidate(
+      {
+        id: crypto.randomUUID(),
+        runId: this.runId,
+        ownerAgentId: agent.id,
+        kind: 'EPISODIC',
+        sourceType: 'OBSERVATION',
+        sourceEventId: ev.id,
+        summary: target
+          ? `Hugo asked me to ${parsed.action.toLowerCase()} ${target.displayName}: "${spokenText}"`
+          : `Hugo asked me to ${parsed.action.toLowerCase()}: "${spokenText}"`,
+        entityIds: target ? [target.id] : [],
+        tags: ['operator', parsed.action.toLowerCase()],
+        facts: {
+          action: parsed.action,
+          targetAgentId: target?.id ?? null,
+          text: spokenText,
+        },
+        importance: 75,
+        confidence: 1.0,
+        simTime: this.clock.simTime,
+        createdAt: new Date().toISOString(),
+        archived: false,
+      },
+      ev.id
+    );
   }
 
   private updateAllNeeds(simDtSeconds: number): void {
@@ -1746,21 +2145,23 @@ export class SimulationRuntime {
       if (!profile) continue;
       if (!this.scheduler.canSchedule(agent.id, profile, nowMs)) continue;
 
-      const directMessages = await this.persistence.listMessages(this.runId, agent.id, 5);
+      const directMessages = await this.persistence.listMessages(this.runId, agent.id, 6);
       const seenMsgIds = new Set(directMessages.map((m) => m.id));
       const overheard = this.recentRoomMessages
         .filter(
           (entry) =>
             !seenMsgIds.has(entry.msg.id) &&
-            entry.msg.senderId !== agent.id &&
-            this.clock.simTime - entry.msg.simTime <= 240 &&
-            Math.hypot(entry.x - agent.x, entry.z - agent.z) <=
-              profile.perception.hearingRadiusMeters
+            this.clock.simTime - entry.msg.simTime <= 1800 &&
+            (entry.msg.senderId === agent.id ||
+              Math.hypot(entry.x - agent.x, entry.z - agent.z) <=
+                profile.perception.hearingRadiusMeters)
         )
-        .slice(-3)
+        .slice(-4)
         .map((entry) => entry.msg);
       const recentMessages = [...directMessages, ...overheard]
         .filter((m) => {
+          const maxAge = m.senderId === 'operator' ? 2400 : 1800;
+          if (this.clock.simTime - m.simTime > maxAge) return false;
           if (m.senderId === 'system') {
             const lower = m.text.toLowerCase();
             if (this.floodedZoneIds.size === 0 && lower.includes('flood')) return false;
@@ -1769,7 +2170,8 @@ export class SimulationRuntime {
           return true;
         })
         .sort((a, b) => b.simTime - a.simTime)
-        .slice(0, 5);
+        .slice(0, 6)
+        .reverse();
 
       const myInitiative = computeInitiativeScore(profile);
       const zoneId = agent.zoneId;
@@ -1782,7 +2184,7 @@ export class SimulationRuntime {
             other.activeTask?.action === 'COMMUNICATE'
         );
       const recentZoneSpeech =
-        zoneId !== null && nowMs - (this.zoneLastSpokenWallMs.get(zoneId) ?? 0) < 3000;
+        zoneId !== null && nowMs - (this.zoneLastSpokenWallMs.get(zoneId) ?? 0) < 900;
       const higherInitiativeReadyInZone =
         zoneId !== null &&
         allAgents.some((other) => {
@@ -1809,7 +2211,7 @@ export class SimulationRuntime {
         weather: this.weather,
         floodedZoneIds: Array.from(this.floodedZoneIds),
         simTime: this.clock.simTime,
-        lastSentText: lastSent && this.clock.simTime - lastSent.simTime <= 180 ? lastSent.text : null,
+        lastSentText: lastSent && this.clock.simTime - lastSent.simTime <= 900 ? lastSent.text : null,
       });
 
       // Record novel/landmark entity discoveries scoped strictly to this perceiving agent
@@ -1879,6 +2281,13 @@ export class SimulationRuntime {
 
       const observation = {
         ...baseObservation,
+        worldContext: {
+          worldId: this.config.id,
+          worldName: this.config.name,
+          theme: this.config.theme ?? 'house',
+          tripContext: this.config.tripContext,
+          sharedZoneIds: this.config.safeZoneIds,
+        },
         relevantMemories,
         relevantBeliefs,
       };
@@ -1930,6 +2339,14 @@ export class SimulationRuntime {
       const task = agent.activeTask;
       if (!task) continue;
 
+      const pausedUntil = this.midTaskPausedUntilTick.get(agent.id);
+      if (pausedUntil !== undefined) {
+        if (this.tickCount < pausedUntil) {
+          continue;
+        }
+        this.midTaskPausedUntilTick.delete(agent.id);
+      }
+
       if (task.state === 'INTERACTING') {
         const rem = (this.interactingTicksRemaining.get(agent.id) ?? 1) - 1;
         if (rem > 0) {
@@ -1939,6 +2356,26 @@ export class SimulationRuntime {
         this.interactingTicksRemaining.delete(agent.id);
         const dialogue = this.pendingDialogue.get(agent.id) ?? null;
         this.pendingDialogue.delete(agent.id);
+
+        const pendingOp = this.pendingOperatorInteractions.get(agent.id);
+        if (pendingOp && task.action === 'COMMUNICATE') {
+          this.pendingOperatorInteractions.delete(agent.id);
+          task.state = 'COMPLETED';
+          task.resultSummary = `${pendingOp.action} ${pendingOp.targetName ?? 'resident'}`;
+          task.finishedSimTime = this.clock.simTime;
+          agent.activeTask = null;
+          await this.persistence.upsertTask(task);
+          await this.executeOperatorInteraction(agent, pendingOp);
+          await this.emitEvent('AGENT', agent.id, 'TASK_COMPLETED', {
+            agentId: agent.id,
+            taskId: task.id,
+            action: task.action,
+            targetId: task.targetId,
+            summary: task.resultSummary,
+          });
+          anyMoved = true;
+          continue;
+        }
 
         const exec = commitTaskEffect({
           agent,
@@ -1956,14 +2393,6 @@ export class SimulationRuntime {
         task.finishedSimTime = this.clock.simTime;
         agent.activeTask = null;
         await this.persistence.upsertTask(task);
-
-        if (exec.ok && task.action === 'MOVE_TO') {
-          const pendingOp = this.pendingOperatorInteractions.get(agent.id);
-          if (pendingOp) {
-            this.pendingOperatorInteractions.delete(agent.id);
-            await this.executeOperatorInteraction(agent, pendingOp);
-          }
-        }
 
         if (exec.ok) {
           if (exec.eventType && exec.eventPayload) {
@@ -1984,6 +2413,78 @@ export class SimulationRuntime {
                   other.activeTask = null;
                   this.interactingTicksRemaining.delete(other.id);
                   this.bumpTaskGeneration(other.id);
+                }
+              }
+            }
+          }
+          // If the resident also spoke out loud while doing a non-COMMUNICATE action (e.g. "H-h-hi Zaria! What are you painting?"),
+          // surface it in their speech bubble and deliver it to the explicitly mentioned resident (skip on REST/WAIT to avoid invite loops)
+          if (!exec.spokenMessage && dialogue && dialogue.trim().length > 0) {
+            const spokenLine = dialogue.trim().slice(0, 160);
+            agent.speechBubble = spokenLine;
+            this.speechBubbleUntilTick.set(agent.id, this.tickCount + 55);
+            if (task.action !== 'REST' && task.action !== 'WAIT') {
+              const lowerLine = spokenLine.toLowerCase();
+              const nearbyPeers = Array.from(this.agents.values())
+                .filter(
+                  (other) =>
+                    other.id !== agent.id &&
+                    Math.hypot(other.x - agent.x, other.z - agent.z) <= 6.5
+                )
+                .sort(
+                  (a, b) =>
+                    Math.hypot(a.x - agent.x, a.z - agent.z) -
+                    Math.hypot(b.x - agent.x, b.z - agent.z)
+                );
+              const mentionedPeer = nearbyPeers.find(
+                (other) =>
+                  lowerLine.includes(other.displayName.toLowerCase()) ||
+                  lowerLine.includes(other.id.toLowerCase())
+              );
+              const addressee = mentionedPeer;
+              const prevSent = this.lastSentByAgent.get(agent.id);
+              const isDuplicateRemark =
+                prevSent !== undefined &&
+                this.clock.simTime - prevSent.simTime <= 600 &&
+                prevSent.text.toLowerCase() === lowerLine;
+              if (addressee && !isDuplicateRemark) {
+                const remarkMsg: AgentMessageRecord = {
+                  id: crypto.randomUUID(),
+                  runId: this.runId,
+                  senderId: agent.id,
+                  senderName: agent.displayName,
+                  recipientId: addressee.id,
+                  text: spokenLine,
+                  simTime: this.clock.simTime,
+                  createdAt: new Date().toISOString(),
+                };
+                await this.persistence.saveMessage(remarkMsg);
+                this.recentRoomMessages.push({
+                  msg: remarkMsg,
+                  zoneId: agent.zoneId,
+                  x: agent.x,
+                  z: agent.z,
+                });
+                if (this.recentRoomMessages.length > 20) {
+                  this.recentRoomMessages.shift();
+                }
+                this.lastSentByAgent.set(agent.id, {
+                  recipientId: addressee.id,
+                  text: spokenLine,
+                  simTime: this.clock.simTime,
+                });
+                this.broadcast({
+                  type: 'agent.message',
+                  runId: this.runId,
+                  sequence: ++this.realtimeSeq,
+                  payload: remarkMsg,
+                });
+                if (addressee.activeTask === null) {
+                  this.bumpTaskGeneration(addressee.id);
+                  this.scheduler.triggerNow(addressee.id);
+                  this.scheduler.scheduleNextIdleDelay(addressee.id, 900);
+                } else {
+                  this.maybeDispatchMidTaskReply(addressee, agent, remarkMsg);
                 }
               }
             }
@@ -2020,22 +2521,40 @@ export class SimulationRuntime {
             agent.speechBubble = exec.spokenMessage.text;
             this.speechBubbleUntilTick.set(agent.id, this.tickCount + 55);
 
-            // If recipient is only idling/wandering, let them pause and listen before replying
+            // If recipient is idling/wandering (without a pending operator command), pause & reply promptly;
+            // if busy in an activity, reply in-character mid-task so nobody feels ignored!
             const recipient = this.agents.get(exec.spokenMessage.recipientId);
-            if (
-              recipient &&
-              recipient.activeTask &&
-              (recipient.activeTask.action === 'WAIT' || recipient.activeTask.action === 'MOVE_TO')
-            ) {
-              recipient.activeTask.state = 'CANCELLED';
-              recipient.activeTask.finishedSimTime = this.clock.simTime;
-              recipient.activeTask.resultSummary = 'Paused to listen to resident';
-              await this.persistence.upsertTask(recipient.activeTask);
-              recipient.activeTask = null;
-              this.interactingTicksRemaining.delete(recipient.id);
-              this.bumpTaskGeneration(recipient.id);
+            if (recipient) {
+              if (
+                recipient.activeTask &&
+                !this.pendingOperatorInteractions.has(recipient.id) &&
+                (recipient.activeTask.action === 'WAIT' || recipient.activeTask.action === 'MOVE_TO')
+              ) {
+                recipient.activeTask.state = 'CANCELLED';
+                recipient.activeTask.finishedSimTime = this.clock.simTime;
+                recipient.activeTask.resultSummary = 'Paused to listen to resident';
+                await this.persistence.upsertTask(recipient.activeTask);
+                recipient.activeTask = null;
+                this.interactingTicksRemaining.delete(recipient.id);
+                this.bumpTaskGeneration(recipient.id);
+              }
+
+              if (recipient.activeTask === null) {
+                this.bumpTaskGeneration(recipient.id);
+                this.scheduler.triggerNow(recipient.id);
+                this.scheduler.scheduleNextIdleDelay(recipient.id, 900);
+              } else {
+                this.maybeDispatchMidTaskReply(recipient, agent, msg);
+              }
+
+              // Hold the speaker briefly nearby so they wait for a reply instead of walking off mid-convo
+              if (
+                !isConversationClosing(exec.spokenMessage.text) &&
+                Math.hypot(recipient.x - agent.x, recipient.z - agent.z) <= 6
+              ) {
+                this.scheduler.scheduleNextIdleDelay(agent.id, 3500);
+              }
             }
-            this.scheduler.scheduleNextIdleDelay(exec.spokenMessage.recipientId, 2400);
             const msgEv = await this.emitEvent('AGENT', agent.id, 'MESSAGE_DELIVERED', {
               senderId: agent.id,
               recipientId: exec.spokenMessage.recipientId,
@@ -2181,6 +2700,11 @@ export class SimulationRuntime {
           task.resultSummary = 'Arrived at destination';
           agent.activeTask = null;
           await this.persistence.upsertTask(task);
+          const pendingOp = this.pendingOperatorInteractions.get(agent.id);
+          if (pendingOp) {
+            this.pendingOperatorInteractions.delete(agent.id);
+            await this.executeOperatorInteraction(agent, pendingOp);
+          }
           samplesToSave.push({
             runId: this.runId,
             agentId: agent.id,
@@ -2198,8 +2722,35 @@ export class SimulationRuntime {
             zoneId: agent.zoneId,
           });
         } else {
+          // If tracking a moving agent for COMMUNICATE, verify we are actually in range before interacting
+          if (task.action === 'COMMUNICATE' && task.targetId) {
+            const targetAgent = this.agents.get(task.targetId);
+            if (targetAgent && Math.hypot(targetAgent.x - agent.x, targetAgent.z - agent.z) > 2.2) {
+              const nearPt = resolveNearestWalkablePoint(
+                this.grid,
+                { x: targetAgent.x, z: targetAgent.z },
+                2
+              );
+              if (nearPt) {
+                const replan = findPathAStar(this.grid, { x: agent.x, z: agent.z }, nearPt);
+                if (replan.status === 'FOUND') {
+                  task.targetPoint = nearPt;
+                  task.waypoints = replan.waypoints;
+                  task.waypointIndex = replan.waypoints.length > 1 ? 1 : 0;
+                  task.navVersion = replan.navVersion;
+                  await this.persistence.upsertTask(task);
+                  continue;
+                }
+              }
+            }
+          }
           task.state = 'INTERACTING';
-          this.interactingTicksRemaining.set(agent.id, this.getInteractionTicks(task));
+          const interactTicks = this.getInteractionTicks(task);
+          this.interactingTicksRemaining.set(agent.id, interactTicks);
+          if (task.action === 'REST' && task.targetId?.startsWith('bed_')) {
+            agent.speechBubble = 'Zzz...';
+            this.speechBubbleUntilTick.set(agent.id, this.tickCount + interactTicks);
+          }
           await this.persistence.upsertTask(task);
           samplesToSave.push({
             runId: this.runId,
@@ -2387,12 +2938,26 @@ export class SimulationRuntime {
   }
 
   private getInteractionTicks(task: AgentTaskSummary): number {
-    if (task.action === 'REST') return 35;
+    const ent = task.targetId ? this.entities.find((e) => e.id === task.targetId) : undefined;
+    if (task.action === 'REST') {
+      const hour = (((this.clock.simTime % 86400) + 86400) % 86400) / 3600;
+      if (ent?.type === 'bed' && (hour >= 21.5 || hour < 6.0)) return 65;
+      return 35;
+    }
     if (task.action === 'WAIT') return 15;
     if (task.action === 'COMMUNICATE') return 14;
-    const ent = task.targetId ? this.entities.find((e) => e.id === task.targetId) : undefined;
     if (ent?.type === 'tv') return 40;
     if (ent?.type === 'easel' || ent?.type === 'stove') return 30;
+    if (
+      ent?.type === 'fountain' ||
+      ent?.type === 'flowerbed' ||
+      ent?.type === 'swing' ||
+      ent?.type === 'bench' ||
+      ent?.type === 'campfire' ||
+      ent?.type === 'fishing_spot' ||
+      ent?.type === 'beach_umbrella'
+    )
+      return 26;
     if (ent?.type === 'cctv_desk') return 18;
     return 12;
   }
@@ -2412,6 +2977,42 @@ export class SimulationRuntime {
       }
       this.entitiesDirty = true;
     }
+  }
+
+  private async maybeAutoClearWeather(): Promise<boolean> {
+    if (this.weather === 'clear' || this.weatherChangedSimTime === null) {
+      return false;
+    }
+    const maxDurationSimSeconds = this.weather === 'storm' ? 4 * 3600 : 3 * 3600;
+    if (this.clock.simTime - this.weatherChangedSimTime < maxDurationSimSeconds) {
+      return false;
+    }
+    const previousWeather = this.weather;
+    this.weather = 'clear';
+    this.weatherChangedSimTime = null;
+    this.envDirty = true;
+    await this.emitEvent('SYSTEM', 'runtime', 'WEATHER_CHANGED', {
+      weather: 'clear',
+      previousWeather,
+      autoCleared: true,
+    });
+    const clearText =
+      previousWeather === 'storm'
+        ? `The storm over ${this.config.name} has passed and the skies are clearing up!`
+        : `The rain at ${this.config.name} has stopped and sunny skies are back.`;
+    for (const ag of this.agents.values()) {
+      await this.persistence.saveMessage({
+        id: crypto.randomUUID(),
+        runId: this.runId,
+        senderId: 'system',
+        senderName: 'Weather Update',
+        recipientId: ag.id,
+        text: clearText,
+        simTime: this.clock.simTime,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    return true;
   }
 
   setMemoryAblation(enabled: boolean): void {

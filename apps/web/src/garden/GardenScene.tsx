@@ -6,7 +6,7 @@ import type {
   EntityRuntimeState,
   WorldConfig,
 } from '@garden-house/contracts';
-import { createChibiTexture } from './chibiSprites';
+import { createChibiTexture, loadThemedSpriteTexture } from './chibiSprites';
 import { addWallDecorations, createFurnitureMesh } from './furnitureMeshes';
 
 export interface GardenSceneProps {
@@ -14,8 +14,10 @@ export interface GardenSceneProps {
   entities: EntityRuntimeState[];
   agents: AgentRuntimeState[];
   weather: 'clear' | 'rain' | 'storm';
+  simTime?: number;
   floodedZoneIds: string[];
   selectedAgentId: string | null;
+  followAgentId?: string | null;
   selectedEntityId: string | null;
   cameraPreset: 'iso' | 'top';
   showPaths: boolean;
@@ -33,8 +35,19 @@ interface AgentVisual {
   targetX: number;
   targetZ: number;
   isMoving: boolean;
+  isSleeping: boolean;
   speechBubble: string | null;
   accentColor: string;
+}
+
+type DayPhase = 'dawn' | 'day' | 'dusk' | 'night';
+
+function getDayPhase(simTime: number): DayPhase {
+  const hour = (((simTime % 86400) + 86400) % 86400) / 3600;
+  if (hour >= 5.5 && hour < 7.5) return 'dawn';
+  if (hour >= 7.5 && hour < 17.5) return 'day';
+  if (hour >= 17.5 && hour < 19.5) return 'dusk';
+  return 'night';
 }
 
 export function GardenScene({
@@ -42,8 +55,10 @@ export function GardenScene({
   entities,
   agents,
   weather,
+  simTime = 28800,
   floodedZoneIds,
   selectedAgentId,
+  followAgentId = null,
   selectedEntityId,
   cameraPreset,
   showPaths,
@@ -63,9 +78,20 @@ export function GardenScene({
   const entityGroupRef = useRef<THREE.Group | null>(null);
   const floodGroupRef = useRef<THREE.Group | null>(null);
   const rainPointsRef = useRef<THREE.Points | null>(null);
+  const cloudGroupRef = useRef<THREE.Group | null>(null);
+  const sunGroupRef = useRef<THREE.Group | null>(null);
+  const moonGroupRef = useRef<THREE.Group | null>(null);
+  const starPointsRef = useRef<THREE.Points | null>(null);
+  const hemiLightRef = useRef<THREE.HemisphereLight | null>(null);
+  const sunLightRef = useRef<THREE.DirectionalLight | null>(null);
+  const nightLampRef = useRef<THREE.PointLight | null>(null);
+  const lawnMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
+  const skyTexturesRef = useRef<Map<string, THREE.CanvasTexture>>(new Map());
   const sceneRef = useRef<THREE.Scene | null>(null);
   const weatherRef = useRef<'clear' | 'rain' | 'storm'>(weather);
   weatherRef.current = weather;
+  const followAgentIdRef = useRef<string | null>(followAgentId);
+  followAgentIdRef.current = followAgentId;
 
   const callbacksRef = useRef({
     onSelectAgent,
@@ -81,7 +107,9 @@ export function GardenScene({
     if (!container) return;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#f6f0e4');
+    const initialSky = createSkyGradientTexture('clear', 'day');
+    skyTexturesRef.current.set('clear:day', initialSky);
+    scene.background = initialSky;
     sceneRef.current = scene;
 
     const camera = new THREE.PerspectiveCamera(
@@ -112,11 +140,12 @@ export function GardenScene({
     controls.update();
     controlsRef.current = controls;
 
-    // Warm bright studio lighting
-    const hemi = new THREE.HemisphereLight('#fffdf8', '#e6d4b8', 1.15);
+    // Warm bright daylight + cozy night indoor fill
+    const hemi = new THREE.HemisphereLight('#ffffff', '#d7e9cd', 1.2);
     scene.add(hemi);
+    hemiLightRef.current = hemi;
 
-    const sun = new THREE.DirectionalLight('#fff6e0', 1.1);
+    const sun = new THREE.DirectionalLight('#fff8e6', 1.15);
     sun.position.set(18, 26, 20);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
@@ -125,6 +154,22 @@ export function GardenScene({
     sun.shadow.camera.top = 20;
     sun.shadow.camera.bottom = -20;
     scene.add(sun);
+    sunLightRef.current = sun;
+
+    const nightLamp = new THREE.PointLight('#ffdf9e', 0, 40, 1.2);
+    nightLamp.position.set(centerX, 6.5, centerZ);
+    scene.add(nightLamp);
+    nightLampRef.current = nightLamp;
+
+    // Grassy garden yard surround under the house
+    const lawnGeo = new THREE.PlaneGeometry(config.bounds.width + 6, config.bounds.depth + 6);
+    const lawnMat = new THREE.MeshStandardMaterial({ color: '#9ed17e', roughness: 0.96 });
+    const lawn = new THREE.Mesh(lawnGeo, lawnMat);
+    lawn.rotation.x = -Math.PI / 2;
+    lawn.position.set(centerX, -0.04, centerZ);
+    lawn.receiveShadow = true;
+    scene.add(lawn);
+    lawnMatRef.current = lawnMat;
 
     // Base ground plane
     const groundGeo = new THREE.PlaneGeometry(config.bounds.width, config.bounds.depth);
@@ -154,13 +199,17 @@ export function GardenScene({
       const cz = (zone.bounds.minZ + zone.bounds.maxZ) / 2;
 
       const zGeo = new THREE.PlaneGeometry(w - 0.06, d - 0.06);
+      const isWaterZone = zone.tags.includes('water');
       const zMat = new THREE.MeshStandardMaterial({
         color: zone.color ?? '#ebe4d8',
-        roughness: 0.92,
+        roughness: isWaterZone ? 0.18 : 0.92,
+        metalness: isWaterZone ? 0.12 : 0,
+        transparent: isWaterZone,
+        opacity: isWaterZone ? 0.84 : 1,
       });
       const zMesh = new THREE.Mesh(zGeo, zMat);
       zMesh.rotation.x = -Math.PI / 2;
-      zMesh.position.set(cx, 0.001, cz);
+      zMesh.position.set(cx, isWaterZone ? -0.012 : 0.001, cz);
       zMesh.receiveShadow = true;
       zMesh.userData = { kind: 'floor', zoneId: zone.id };
       scene.add(zMesh);
@@ -204,7 +253,9 @@ export function GardenScene({
       scene.add(wMesh);
     }
 
-    addWallDecorations(scene);
+    if (config.id === 'garden_home_v1') {
+      addWallDecorations(scene);
+    }
 
     const entityGroup = new THREE.Group();
     scene.add(entityGroup);
@@ -238,6 +289,74 @@ export function GardenScene({
     rainPoints.visible = false;
     scene.add(rainPoints);
     rainPointsRef.current = rainPoints;
+
+    // Warm sun & drifting fluffy 3D clouds in the surrounding sky
+    const sunGroup = new THREE.Group();
+    const sunCore = new THREE.Mesh(
+      new THREE.SphereGeometry(1.7, 24, 24),
+      new THREE.MeshBasicMaterial({ color: '#fff3a1' })
+    );
+    const sunHalo = new THREE.Mesh(
+      new THREE.SphereGeometry(2.6, 24, 24),
+      new THREE.MeshBasicMaterial({ color: '#fde68a', transparent: true, opacity: 0.35 })
+    );
+    sunGroup.add(sunCore, sunHalo);
+    sunGroup.position.set(centerX + 16, 13, -15);
+    scene.add(sunGroup);
+    sunGroupRef.current = sunGroup;
+
+    // Glowing moon & starry night sky
+    const moonGroup = new THREE.Group();
+    const moonCore = new THREE.Mesh(
+      new THREE.SphereGeometry(1.35, 24, 24),
+      new THREE.MeshBasicMaterial({ color: '#f8fafc' })
+    );
+    const moonHalo = new THREE.Mesh(
+      new THREE.SphereGeometry(2.1, 24, 24),
+      new THREE.MeshBasicMaterial({ color: '#c7d2fe', transparent: true, opacity: 0.28 })
+    );
+    moonGroup.add(moonCore, moonHalo);
+    moonGroup.position.set(centerX - 15, 13, -15);
+    moonGroup.visible = false;
+    scene.add(moonGroup);
+    moonGroupRef.current = moonGroup;
+
+    const starCount = 220;
+    const starPositions = new Float32Array(starCount * 3);
+    for (let i = 0; i < starCount; i++) {
+      starPositions[i * 3] = centerX + (Math.random() - 0.5) * 65;
+      starPositions[i * 3 + 1] = 8 + Math.random() * 14;
+      starPositions[i * 3 + 2] = -18 + Math.random() * 12;
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+    const starPoints = new THREE.Points(
+      starGeo,
+      new THREE.PointsMaterial({ color: '#fef9c3', size: 0.22, transparent: true, opacity: 0.85 })
+    );
+    starPoints.visible = false;
+    scene.add(starPoints);
+    starPointsRef.current = starPoints;
+
+    const cloudGroup = new THREE.Group();
+    const cloudSpecs = [
+      { x: centerX - 18, y: 7.5, z: -10, scale: 1.15, speed: 0.32 },
+      { x: centerX - 6, y: 9.2, z: -13, scale: 1.35, speed: 0.24 },
+      { x: centerX + 8, y: 8.1, z: -11, scale: 1.05, speed: 0.38 },
+      { x: centerX + 20, y: 9.6, z: -14, scale: 1.25, speed: 0.28 },
+      { x: centerX - 21, y: 6.4, z: centerZ - 1, scale: 0.95, speed: 0.26 },
+      { x: centerX + 22, y: 6.8, z: centerZ + 1, scale: 1.0, speed: 0.3 },
+      { x: centerX - 14, y: 8.8, z: centerZ + 22, scale: 1.1, speed: 0.22 },
+      { x: centerX + 12, y: 8.5, z: centerZ + 24, scale: 1.2, speed: 0.27 },
+    ];
+    for (const spec of cloudSpecs) {
+      const cloud = createCloudCluster(spec.scale);
+      cloud.position.set(spec.x, spec.y, spec.z);
+      cloud.userData = { speed: spec.speed, baseY: spec.y, phase: spec.x * 0.3 };
+      cloudGroup.add(cloud);
+    }
+    scene.add(cloudGroup);
+    cloudGroupRef.current = cloudGroup;
 
     // Pointer picking
     const raycaster = new THREE.Raycaster();
@@ -323,7 +442,9 @@ export function GardenScene({
           lerpAlpha
         );
         const bob = visual.isMoving ? Math.abs(Math.sin(elapsed * 10)) * 0.08 : 0;
-        visual.sprite.position.y = 0.65 + bob;
+        const sleepBob = visual.isSleeping ? Math.sin(elapsed * 2.2) * 0.025 : 0;
+        visual.sprite.position.y = (visual.isSleeping ? 0.42 : 0.65) + bob + sleepBob;
+        visual.sprite.material.rotation = visual.isSleeping ? 0.26 : 0;
 
         const el = bubbleElsRef.current.get(agentId);
         if (el) {
@@ -360,7 +481,30 @@ export function GardenScene({
         b.el.style.transform = `translate(-50%, -100%) translate3d(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0)`;
       }
 
+      if (followAgentIdRef.current) {
+        const followed = agentVisualsRef.current.get(followAgentIdRef.current);
+        if (followed) {
+          controls.target.lerp(
+            new THREE.Vector3(followed.group.position.x, 0, followed.group.position.z),
+            0.08
+          );
+        }
+      }
+
       controls.update();
+      if (cloudGroupRef.current) {
+        const minX = centerX - 30;
+        const maxX = centerX + 30;
+        const weatherSpeedBoost = weatherRef.current === 'storm' ? 2.4 : weatherRef.current === 'rain' ? 1.5 : 1.0;
+        for (const cloud of cloudGroupRef.current.children) {
+          const speed = Number(cloud.userData.speed ?? 0.25) * weatherSpeedBoost;
+          const baseY = Number(cloud.userData.baseY ?? 8);
+          const phase = Number(cloud.userData.phase ?? 0);
+          cloud.position.x += speed * dt;
+          if (cloud.position.x > maxX) cloud.position.x = minX;
+          cloud.position.y = baseY + Math.sin(elapsed * 0.45 + phase) * 0.18;
+        }
+      }
       if (rainPointsRef.current && rainPointsRef.current.visible) {
         const pos = rainPointsRef.current.geometry.getAttribute('position') as THREE.BufferAttribute;
         const speed = weatherRef.current === 'storm' ? 14 : 9;
@@ -386,6 +530,8 @@ export function GardenScene({
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.dispose();
       renderer.dispose();
+      skyTexturesRef.current.forEach((tex) => tex.dispose());
+      skyTexturesRef.current.clear();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
@@ -411,16 +557,111 @@ export function GardenScene({
     controls.update();
   }, [cameraPreset, config]);
 
-  // Sync weather & flood water planes
+  // Sync weather, day-to-night cycle & flood water planes
   useEffect(() => {
     const scene = sceneRef.current;
     const floodGroup = floodGroupRef.current;
     const rainPoints = rainPointsRef.current;
     if (!scene || !floodGroup || !rainPoints) return;
 
-    scene.background = new THREE.Color(
-      weather === 'storm' ? '#cfd7e3' : weather === 'rain' ? '#e3e8ee' : '#f6f0e4'
-    );
+    const phase = getDayPhase(simTime);
+    const skyKey = `${weather}:${phase}`;
+    let skyTex = skyTexturesRef.current.get(skyKey);
+    if (!skyTex) {
+      skyTex = createSkyGradientTexture(weather, phase);
+      skyTexturesRef.current.set(skyKey, skyTex);
+    }
+    scene.background = skyTex;
+
+    if (sunGroupRef.current) {
+      sunGroupRef.current.visible = weather === 'clear' && phase !== 'night';
+      const sunY = phase === 'day' ? 13 : 7.5;
+      sunGroupRef.current.position.y = sunY;
+    }
+    if (moonGroupRef.current) {
+      moonGroupRef.current.visible = phase === 'night' && weather !== 'storm';
+    }
+    if (starPointsRef.current) {
+      starPointsRef.current.visible = phase === 'night' && weather === 'clear';
+    }
+    if (hemiLightRef.current && sunLightRef.current && nightLampRef.current) {
+      if (phase === 'night') {
+        hemiLightRef.current.color.set('#a5b4fc');
+        hemiLightRef.current.groundColor.set('#334155');
+        hemiLightRef.current.intensity = 0.72;
+        sunLightRef.current.color.set('#c7d2fe');
+        sunLightRef.current.intensity = 0.48;
+        nightLampRef.current.intensity = 1.15;
+      } else if (phase === 'dusk') {
+        hemiLightRef.current.color.set('#fed7aa');
+        hemiLightRef.current.groundColor.set('#9a7b6e');
+        hemiLightRef.current.intensity = 0.92;
+        sunLightRef.current.color.set('#fb923c');
+        sunLightRef.current.intensity = 0.85;
+        nightLampRef.current.intensity = 0.55;
+      } else if (phase === 'dawn') {
+        hemiLightRef.current.color.set('#fde68a');
+        hemiLightRef.current.groundColor.set('#cbd5e1');
+        hemiLightRef.current.intensity = 1.02;
+        sunLightRef.current.color.set('#fed7aa');
+        sunLightRef.current.intensity = 0.95;
+        nightLampRef.current.intensity = 0.25;
+      } else {
+        hemiLightRef.current.color.set('#ffffff');
+        hemiLightRef.current.groundColor.set('#d7e9cd');
+        hemiLightRef.current.intensity = 1.2;
+        sunLightRef.current.color.set('#fff8e6');
+        sunLightRef.current.intensity = 1.15;
+        nightLampRef.current.intensity = 0;
+      }
+    }
+    if (lawnMatRef.current) {
+      const theme = config.theme ?? 'house';
+      if (phase === 'night') {
+        lawnMatRef.current.color.set(
+          theme === 'beach' ? '#7a6c52' : theme === 'camping' ? '#2c4232' : '#4d6b53'
+        );
+      } else if (phase === 'dusk') {
+        lawnMatRef.current.color.set(
+          theme === 'beach' ? '#c8a97e' : theme === 'camping' ? '#587851' : '#7aa16c'
+        );
+      } else if (theme === 'beach') {
+        lawnMatRef.current.color.set(
+          weather === 'storm' ? '#b8a88a' : weather === 'rain' ? '#cfbe9d' : '#ecd9ae'
+        );
+      } else if (theme === 'camping') {
+        lawnMatRef.current.color.set(
+          weather === 'storm' ? '#4f6d52' : weather === 'rain' ? '#5d825d' : '#72a362'
+        );
+      } else if (theme === 'fishing') {
+        lawnMatRef.current.color.set(
+          weather === 'storm' ? '#5b7f64' : weather === 'rain' ? '#6d9973' : '#85c774'
+        );
+      } else {
+        lawnMatRef.current.color.set(
+          weather === 'storm' ? '#6c8e6e' : weather === 'rain' ? '#7ea67b' : '#9ed17e'
+        );
+      }
+    }
+    if (cloudGroupRef.current) {
+      const cloudColor =
+        phase === 'night'
+          ? '#64748b'
+          : phase === 'dusk'
+            ? '#fbcfe8'
+            : weather === 'storm'
+              ? '#9aa9ba'
+              : weather === 'rain'
+                ? '#dce5ef'
+                : '#ffffff';
+      for (const cloud of cloudGroupRef.current.children) {
+        cloud.traverse((obj) => {
+          if (obj instanceof THREE.Mesh && obj.material instanceof THREE.MeshStandardMaterial) {
+            obj.material.color.set(cloudColor);
+          }
+        });
+      }
+    }
     rainPoints.visible = weather !== 'clear';
 
     floodGroup.clear();
@@ -457,7 +698,7 @@ export function GardenScene({
       );
       floodGroup.add(foam);
     }
-  }, [weather, floodedZoneIds, config]);
+  }, [weather, simTime, floodedZoneIds, config]);
 
   // Sync entities
   useEffect(() => {
@@ -511,18 +752,26 @@ export function GardenScene({
         ring.visible = false;
         group.add(ring);
 
-        // Chibi billboard (load sliced user sprite PNG, fallback to canvas texture)
-        const fallbackTex = createChibiTexture(agent.id);
+        // Chibi billboard (reuse user sprite PNG with trip outfits when on a trip, fallback to canvas texture)
+        const theme = config.theme ?? 'house';
+        const fallbackTex = createChibiTexture(agent.id, theme);
         const spriteMat = new THREE.SpriteMaterial({
           map: fallbackTex,
           transparent: true,
         });
-        const loader = new THREE.TextureLoader();
-        loader.load(`/sprites/${agent.id}.png`, (loadedTex) => {
-          loadedTex.colorSpace = THREE.SRGBColorSpace;
-          spriteMat.map = loadedTex;
-          spriteMat.needsUpdate = true;
-        });
+        void loadThemedSpriteTexture(agent.id, theme)
+          .then((loadedTex) => {
+            spriteMat.map = loadedTex;
+            spriteMat.needsUpdate = true;
+          })
+          .catch(() => {
+            const loader = new THREE.TextureLoader();
+            loader.load(`/sprites/${agent.id}.png`, (loadedTex) => {
+              loadedTex.colorSpace = THREE.SRGBColorSpace;
+              spriteMat.map = loadedTex;
+              spriteMat.needsUpdate = true;
+            });
+          });
         const sprite = new THREE.Sprite(spriteMat);
         const size = agent.id === 'nixia' ? 1.15 : 1.32;
         sprite.scale.set(size, size, 1);
@@ -544,6 +793,7 @@ export function GardenScene({
           targetX: agent.x,
           targetZ: agent.z,
           isMoving: false,
+          isSleeping: false,
           speechBubble: agent.speechBubble,
           accentColor: agent.accentColor,
         };
@@ -562,12 +812,17 @@ export function GardenScene({
       visual.targetX = agent.x;
       visual.targetZ = agent.z;
       visual.isMoving = agent.activeTask?.state === 'MOVING';
+      visual.isSleeping =
+        agent.activeTask?.action === 'REST' &&
+        agent.activeTask?.state === 'INTERACTING' &&
+        Boolean(agent.activeTask?.targetId?.startsWith('bed_'));
       visual.ring.visible = agent.id === selectedAgentId;
-      visual.speechBubble = agent.speechBubble;
+      const effectiveBubble = agent.speechBubble ?? (visual.isSleeping ? 'Zzz...' : null);
+      visual.speechBubble = effectiveBubble;
 
       const bubbleEl = bubbleElsRef.current.get(agent.id);
-      if (bubbleEl && bubbleEl.textContent !== (agent.speechBubble ?? '')) {
-        bubbleEl.textContent = agent.speechBubble ?? '';
+      if (bubbleEl && bubbleEl.textContent !== (effectiveBubble ?? '')) {
+        bubbleEl.textContent = effectiveBubble ?? '';
       }
     }
 
@@ -664,4 +919,77 @@ function createTextSprite(
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   return new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true }));
+}
+
+function createSkyGradientTexture(
+  weather: 'clear' | 'rain' | 'storm',
+  phase: DayPhase = 'day'
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 16;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+  const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+
+  if (phase === 'night') {
+    grad.addColorStop(0, weather === 'storm' ? '#090d16' : '#0f172a');
+    grad.addColorStop(0.55, weather === 'storm' ? '#1e293b' : '#1e293b');
+    grad.addColorStop(1, weather === 'storm' ? '#334155' : '#312e81');
+  } else if (phase === 'dusk') {
+    grad.addColorStop(0, '#4338ca');
+    grad.addColorStop(0.45, '#db2777');
+    grad.addColorStop(0.8, '#fb923c');
+    grad.addColorStop(1, '#fde68a');
+  } else if (phase === 'dawn') {
+    grad.addColorStop(0, '#60a5fa');
+    grad.addColorStop(0.5, '#f9a8d4');
+    grad.addColorStop(0.85, '#fed7aa');
+    grad.addColorStop(1, '#fef9c3');
+  } else if (weather === 'storm') {
+    grad.addColorStop(0, '#4a5f78');
+    grad.addColorStop(0.55, '#6e849d');
+    grad.addColorStop(1, '#a9bac9');
+  } else if (weather === 'rain') {
+    grad.addColorStop(0, '#6a89a8');
+    grad.addColorStop(0.55, '#9ab6cf');
+    grad.addColorStop(1, '#d3e2ee');
+  } else {
+    grad.addColorStop(0, '#3b9ae8');
+    grad.addColorStop(0.5, '#7ec8f8');
+    grad.addColorStop(0.85, '#c4ebff');
+    grad.addColorStop(1, '#e6f6ff');
+  }
+
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+function createCloudCluster(scale = 1): THREE.Group {
+  const group = new THREE.Group();
+  const puffs = [
+    { x: 0, y: 0.25, z: 0, r: 1.05 },
+    { x: -1.0, y: 0.0, z: 0.12, r: 0.8 },
+    { x: 1.05, y: 0.05, z: -0.1, r: 0.85 },
+    { x: -0.45, y: 0.52, z: -0.15, r: 0.72 },
+    { x: 0.5, y: 0.45, z: 0.15, r: 0.68 },
+  ];
+  for (const puff of puffs) {
+    const mat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      roughness: 0.95,
+      metalness: 0,
+      transparent: true,
+      opacity: 0.92,
+    });
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(puff.r, 14, 12), mat);
+    mesh.position.set(puff.x, puff.y, puff.z);
+    mesh.scale.set(1.2, 0.72, 0.9);
+    group.add(mesh);
+  }
+  group.scale.setScalar(scale);
+  return group;
 }

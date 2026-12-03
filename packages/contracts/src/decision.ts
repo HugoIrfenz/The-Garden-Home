@@ -67,6 +67,13 @@ export interface AgentObservation {
   zoneId: string | null;
   weather: 'clear' | 'rain' | 'storm';
   floodedZoneIds?: string[];
+  worldContext?: {
+    worldId: string;
+    worldName: string;
+    theme: string;
+    tripContext?: string;
+    sharedZoneIds: string[];
+  };
   nearbyEntities: PerceivedEntity[];
   nearbyAgents: PerceivedAgent[];
   recentMessages: AgentMessageRecord[];
